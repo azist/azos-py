@@ -21,6 +21,11 @@ inspects slices and *stamps* (`UPDATE`s) the `status` of `tbl_task` so that it i
 This document extracts the rules, derived from `status` / date columns of **both** tables, that the TID must enforce, and the
 concurrency contract (`FOR UPDATE SKIP LOCKED`, no mutexes, no advisory locks, no `tbl_mutex`) that makes the TID and workers safe to run in many instances concurrently.
 
+While we could use some storage-specific functionality like `NOTIFY` in PgSQL, we want to keep our logical solution
+storage-agnostic so we could implement task memory in a polyglot style in future.
+
+> The default implementation is PgSQL version >= 16 and we concentrate on this tech for the rest of this document
+
 ### Goals
 
 - G1. Define a **deterministic, total** function: *(task row, slice rows, antecedent row, now) → target task status*.

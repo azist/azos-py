@@ -242,6 +242,9 @@ class TaskCreateArgs:
 
 
     slices: list[SliceCreateArgs]
+    """
+    List of task slices
+    """
 
     def __post_init__(self):
         Validol(self) \
@@ -276,22 +279,25 @@ class TaskCreateArgs:
 
 
 
+@dataclass(frozen=True, slots=True)
+class TaskSliceInfo:
+    pass
+
+@dataclass(frozen=True, slots=True)
+class TaskSliceDetailedInfo(TaskInfo):
+    pass
 
 
 @dataclass(frozen=True, slots=True)
 class TaskSliceHandle:
     """Controls distributed task slice in SGA akin to a distributed memory task pointer"""
-    g_task: int
     g_slice: int
-    trace_uuid: str
-    seq: int
-    caption: str
-    app: str
-    component: str
-    runas: str
-    timeout: float  # Max run time in seconds: tbl_task.slice_timeout_sec, after which the slice is deemed abandoned
-    args: Descriptor
-    run_count: int  # Execution attempt number (1 = first) assigned at acquire; used to reject stale releases
+    """Task Slice gdid"""
+
+    ctag: str
+    """UUID assigned at creation which can be used for log correlation"""
+
+
 
 
 @dataclass(frozen=True, slots=True)
@@ -475,8 +481,11 @@ class SGAMemory(AsyncDaemon):
     @property
     @override
     def interval_s(self) -> float:
-        return uniform(10, 10 + self._jitter_s)
+        return uniform(5, 5 + self._jitter_s)
 
+    # Throwing exceptions will bring whole daemon in failed state via base behavior
+    # Temporary implementation errors like SQL timeouts should be handled in derived classes,
+    # and only leaked here if permanent failure (such as malformed SQL) or Db failing X times in a row
     @override
     async def do_work(self, stop_event: Event) -> None:
         if stop_event.is_set(): return
@@ -485,44 +494,67 @@ class SGAMemory(AsyncDaemon):
             await self.drop_expired_mutexes()
 
         if self._drop_expired_slots:
-          if await self._random_delay(stop_event): return
+          if await self._random_delay(stop_event, 1.0, 3.5): return
           await self.drop_expired_slots()
 
         # this is a TaskInvariantDaemon-like work, but we do it here for simplicity and to avoid another daemon
         if self._ensure_task_invariants:
-          if await self._random_delay(stop_event, 1.5, 7.5): return
+          if await self._random_delay(stop_event, 1.0, 3.5): return
           await self.ensure_task_invariants()
 
 
     #region ### System Behaviors ###
     @abstractmethod
     async def drop_expired_mutexes(self):
-        """Drops all mutexes that reached past EOL and never released"""
+        """
+        Drops all mutexes that reached past EOL and never released.
+        Handle temp errors yourself and only leak out permanent failures
+        """
 
     @abstractmethod
     async def drop_expired_slots(self):
-        """Drops all slots that reached past EOL and never deleted"""
+        """
+        Drops all slots that reached past EOL and never deleted.
+        Handle temp errors yourself and only leak out permanent failures
+        """
 
     @abstractmethod
     async def ensure_task_invariants(self):
-        """TID - TaskInvariantDaemon: Ensures that all tasks in SGA are in a valid state, e.g. slices that are abandoned are failed, etc"""
+        """
+        TID - TaskInvariantDaemon: Ensures that all tasks in SGA are in a valid state, e.g. slices that are abandoned are failed, etc.
+        Handle temp errors yourself and only leak out permanent failures
+        """
     #endregion
 
 
     #region #### TASKS ####
     @abstractmethod
-    async def task_get_list(self, filter: Filter) -> list[TaskInfo]:
+    async def task_list(self, filter: Filter) -> list[TaskInfo]:
         """
         Returns a list of tasks in SGA, optionally filtered by filter expression which is processed using ast.
         This is a lightweight call that does not return task arguments or status data.
         """
 
     @abstractmethod
-    async def task_get_info(self, g_task: int, details: bool = False) -> TaskInfo | TaskDetailedInfo | None:
+    async def task_info(self, handle: TaskHandle, details: bool = False) -> TaskInfo | TaskDetailedInfo | None:
         """
         Returns read-only information about a task, or None if the task does not exist.
-        This is a lightweight call that does not return task arguments or status data.
+        This is a lightweight call that may or may not return task arguments or status data.
         """
+
+    @abstractmethod
+    async def task_slice_list(self, handle: TaskHandle) -> list[TaskSliceInfo] | None:
+        """
+        Returns a list of task slices for task. None if such task is not found
+        """
+
+    @abstractmethod
+    async def task_slice_info(self, handle: TaskSliceHandle, details: bool = False) -> TaskSliceInfo | TaskSliceDetailedInfo | None:
+        """
+        Returns read-only information about a task slice, or None if the task slice does not exist.
+        This is a lightweight call that may or may not return task slice arguments or status data.
+        """
+
 
     @abstractmethod
     async def task_create(self, args: TaskCreateArgs) -> TaskHandle | None:
@@ -532,7 +564,7 @@ class SGAMemory(AsyncDaemon):
         """
 
     @abstractmethod
-    async def task_slice_acquire(self, app: str, component: str) -> TaskSliceHandle | None:
+    async def task_slice_acquire(self, app: str, component: str) -> TaskSliceDetailedInfo | None:
         """
         Retrieves a slice of pending work for tasks scheduled to run by specific app and component.
         If None is returned - there is nothing pending to work on, otherwise the slice is acquired for execution
@@ -547,7 +579,7 @@ class SGAMemory(AsyncDaemon):
         """
 
     @abstractmethod
-    async def task_slice_release_failed(self, handle: TaskSliceHandle, error: Exception) -> None:
+    async def task_slice_release_failed(self, handle: TaskSliceHandle, message: str, error: Exception) -> None:
         """
         Releases the slice back to SGA and marks it as failed. The outcome is decided atomically: if retries remain
         (`run_count <= task.retry_limit`) the slice goes to RETRYING (120) and is re-acquirable after back-off,
@@ -558,7 +590,7 @@ class SGAMemory(AsyncDaemon):
         """
 
     @abstractmethod
-    async def task_slice_release_success(self, handle: TaskSliceHandle, result: dict | None) -> None:
+    async def task_slice_release_success(self, handle: TaskSliceHandle, message: str, result: dict | None) -> None:
         """
         Releases the slice back to SGA and marks it as completed successfully, so that it can stop being considered
         for future work. The result is set on a slice level if any.

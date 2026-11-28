@@ -363,6 +363,9 @@ class PgSGAMemory(SGAMemory):
         #todo Implement Invariants logic here
         ...
 
+
+    # KEEP THIS at the end of the file ###################################################################
+
     # List of task operations:
     # ------------------------
     # task_list(filter: str) -> list[TaskInfo]
@@ -383,4 +386,4 @@ class PgSGAMemory(SGAMemory):
     # 3. Analyze state machine yet again, e.g. what happens if task is killed while slice is being processed, etc.
     # 4. Do we need slice invariants (e.g. when max retry count is reached?)
     # 5. Revise Task and task slice indexing - remove duplicate indexes
-    # 6. Implement methods above including invariants ensurance
+    # 6. Implement methods above including invariants insurance

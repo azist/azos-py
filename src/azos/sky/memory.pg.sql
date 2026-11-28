@@ -286,5 +286,6 @@ create table tbl_taskslice
     constraint "pk_taskslice" primary key ("gdid"),
     constraint "uk_taskslice" unique ("g_task", "seq"),
     constraint "fk_taskslice_task" foreign key ("g_task") references "tbl_task"("gdid"),
-    constraint "chk_taskslice_args_maxsize" check (pg_column_size("args") <= 262144) -- 256 KB
+    constraint "chk_taskslice_args_maxsize" check (pg_column_size("args") <= 262144), -- 256 KB
+    constraint "chk_taskslice_result_maxsize" check (pg_column_size("result") <= 262144) -- 256 KB
 );
