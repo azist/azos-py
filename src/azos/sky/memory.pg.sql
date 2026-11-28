@@ -260,7 +260,7 @@ create table tbl_taskslice
     "gdid"        bigint         not null, -- Task Slice unique ID
     "g_task"      bigint         not null, -- FK Task
     "seq"         int            not null, -- Slice list sequence number within task
-
+    "title"       varchar(64)    not null, -- Slice title used for admin/UI
 
     "start_host"  varchar(128)   not null, -- Host name that started the latest/current execution (including retry)
     "start_utc"   timestamp,               -- When slice was started the latest/current execution (including retry), NULL until first started

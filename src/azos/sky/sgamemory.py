@@ -38,6 +38,17 @@ import azos.sky.constraints as sz
 
 
 @dataclass(frozen=True, slots=True)
+class TaskHandle:
+    """Identifies a distributed task in SGA, used by task-level calls such as kill/bad request"""
+
+    g_task: int
+    """Unique task id assigned at creation"""
+
+    ctag: str
+    """UUID assigned at creation which can be used for log correlation"""
+
+
+@dataclass(frozen=True, slots=True)
 class TaskInfo:
     """Provides read-only information about tasks"""
 
@@ -98,6 +109,10 @@ class TaskInfo:
     args_snippet: str
     """Argument snippet for display purposes"""
 
+    def to_handle(self) -> TaskHandle:
+        """Converts info to handle object"""
+        return TaskHandle(self.gdid, self.ctag)
+
 
 @dataclass(frozen=True, slots=True)
 class TaskDetailedInfo(TaskInfo):
@@ -132,14 +147,6 @@ class TaskDetailedInfo(TaskInfo):
 
 
 
-@dataclass(frozen=True, slots=True)
-class TaskHandle:
-    """Controls a distributed task as a whole in SGA, used by task-level calls such as kill/bad request"""
-    g_task: int
-    """Unique task id assigned at creation"""
-
-    ctag: str
-    """UUID assigned at creation which can be used for log correlation"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,14 +163,17 @@ class TaskCreateArgs:
         unique g_slice to the slice
         """
 
+        title: str
+        """Task slice title for admin UI"""
+
         args:  dict
         """Task Slice arguments"""
 
         def __post_init__(self):
             Validol(self) \
+                .is_str('title', True, 1, sz.TASK_TITLE_MAX_LEN) \
                 .test('Args must be a dict within entry count limit', lambda v: isinstance(v.target.args, dict) and len(v.target.args) <= sz.TASK_ARGS_MAX_ENTRY_COUNT) \
                 .throw()
-
 
 
     title: str
@@ -278,24 +288,74 @@ class TaskCreateArgs:
           .throw()
 
 
-
-@dataclass(frozen=True, slots=True)
-class TaskSliceInfo:
-    pass
-
-@dataclass(frozen=True, slots=True)
-class TaskSliceDetailedInfo(TaskInfo):
-    pass
-
-
 @dataclass(frozen=True, slots=True)
 class TaskSliceHandle:
-    """Controls distributed task slice in SGA akin to a distributed memory task pointer"""
+    """Identifies distributed task slice in SGA akin to a distributed memory task pointer"""
+
+    g_task: int
+    """Task Gdid"""
+
+    ctag: str
+    """Task UUID assigned at creation which can be used for log correlation"""
+
     g_slice: int
     """Task Slice gdid"""
 
+
+@dataclass(frozen=True, slots=True)
+class TaskSliceInfo:
+    """Provides read-only information about task slices"""
+
+    gdid: int
+    """Unique task slice id"""
+
+    g_task: int
+    """Unique task id"""
+
     ctag: str
-    """UUID assigned at creation which can be used for log correlation"""
+    """Task UUID assigned at creation which can be used for log correlation"""
+
+    seq: int
+    """Slice list sequence number within the parent task"""
+
+    title: str
+    """Slice title used for admin/UI"""
+
+    start_host: str
+    """Host name that started latest execution"""
+
+    start_utc: datetime
+    """The UTC timestamp when latest exec started"""
+
+    status: int
+    """Task slice status"""
+
+    status_host: str
+    """Host name that set the status"""
+
+    status_msg: str | None
+    """Optional status message"""
+
+    status_utc: datetime
+    """The UTC timestamp as of which status is set"""
+
+    run_count: int
+    """How many times the slice execution has been tried to run"""
+
+    def to_handle(self) -> TaskSliceHandle:
+        """Converts info to handle object"""
+        return TaskSliceHandle(self.g_task, self.ctag, self.gdid)
+
+
+@dataclass(frozen=True, slots=True)
+class TaskSliceDetailedInfo(TaskInfo):
+    """Provides read-only information about task slices with arguments and results"""
+
+    args: dict
+    """Task slice arguments"""
+
+    result: dict | None
+    """Optional task slice execution result"""
 
 
 
@@ -555,7 +615,6 @@ class SGAMemory(AsyncDaemon):
         This is a lightweight call that may or may not return task slice arguments or status data.
         """
 
-
     @abstractmethod
     async def task_create(self, args: TaskCreateArgs) -> TaskHandle | None:
         """
@@ -649,7 +708,7 @@ class SGAMemory(AsyncDaemon):
     #region ### RAM Slots ###
 
     @abstractmethod
-    async def ram_slot_list(self, filter: Filter) -> list[RamSlotInfo]
+    async def ram_slot_list(self, filter: Filter) -> list[RamSlotInfo]:
        """
         Returns a list of ram slots in SGA, optionally filtered by filter expression which is processed using ast.
        """
