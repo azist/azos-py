@@ -4,7 +4,8 @@ Provides `PgSGAMemory` implementing `SGAMemory` base class using Postgres SQL
 Copyright (C) 2020 - 2026 Azist, MIT License
 """
 
-from datetime import timedelta
+from dataclasses import dataclass
+from datetime import datetime, timedelta
 from time import perf_counter
 from typing import override
 
@@ -90,6 +91,119 @@ SQL_SLOT_DROP_EXPIRED = '''WITH deleted AS (DELETE FROM tbl_slot WHERE "end_utc"
 SELECT count(*) FROM deleted'''
 
 
+#region *** TASK INVARIANT (TID) ***
+
+# Phase 1: reaps abandoned slices (worker died while holding the slice) using the same atomic 120/500 classification
+# as `task_slice_release_failed`. Row-locks ONLY slice rows with SKIP LOCKED. The guard `status = 100` protects from late releases.
+# cand = Candidates CTE
+SQL_TID_REAP_SLICES = f'''
+WITH cand AS (
+  SELECT
+    s."gdid"
+  FROM
+    tbl_taskslice s JOIN tbl_task t ON t."gdid" = s."g_task"
+  WHERE
+    s."status" = {sz.SLICE_STATUS_RUNNING} AND s."start_utc" < $now - t."slice_timeout_sec" * interval '1 second'
+  ORDER BY
+    s."gdid"
+  LIMIT $batch
+  FOR UPDATE OF s SKIP LOCKED
+)
+UPDATE tbl_taskslice s SET
+  "status"      = CASE WHEN s."run_count" <= t."retry_limit" THEN {sz.SLICE_STATUS_RETRYING} ELSE {sz.SLICE_STATUS_FAILED} END,
+  "status_utc"  = $now,
+  "status_host" = $host,
+  "status_msg"  = 'abandoned',
+  "result"      = '{{"error": "abandoned: slice timeout"}}'::jsonb
+FROM
+  cand c, tbl_task t
+WHERE
+  (s."gdid" = c."gdid") AND
+  (t."gdid" = s."g_task") AND
+  (s."status" = {sz.SLICE_STATUS_RUNNING})
+'''
+
+# Phase 2: a page of non-terminal tasks (keyset by gdid - no starvation) with slice aggregates (lock-free read of slices)
+# and antecedent status (NULL when there is no antecedent or it does not exist - told apart by g_antecedent).
+# Row-locks ONLY task rows with SKIP LOCKED. DB clock is the only clock used.
+SQL_TID_TASK_PAGE = '''
+SELECT
+  t."gdid", t."ctag", t."status", t."mode", t."sd_utc", t."ed_utc",
+  t."g_antecedent", t."antecedent_success", an."status" AS "ant_status",
+  (now() AT TIME ZONE 'UTC') AS "now",
+  ag."n", ag."s", ag."f", ag."r", ag."x", ag."c", ag."rc"
+FROM
+  tbl_task t
+    LEFT JOIN
+      tbl_task an ON an."gdid" = t."g_antecedent"
+CROSS JOIN LATERAL (
+  SELECT count(*) AS "n",
+         count(*) FILTER (WHERE "status" = 200) AS "s",
+         count(*) FILTER (WHERE "status" = 500) AS "f",
+         count(*) FILTER (WHERE "status" = 120) AS "r",
+         count(*) FILTER (WHERE "status" = 100) AS "x",
+         count(*) FILTER (WHERE "status" = 0)   AS "c",
+         coalesce(max("run_count"), 0)          AS "rc"
+  FROM tbl_taskslice WHERE "g_task" = t."gdid"
+) ag
+WHERE
+  (t."gdid" > $cursor) AND (t."status" IN (0, 100, 120))
+ORDER BY
+  t."gdid"
+LIMIT $batch
+FOR UPDATE OF t SKIP LOCKED
+'''
+
+# Stamps the task status. The `status = $observed` guard never overwrites concurrent kill/bad-request/other writers.
+SQL_TID_STAMP_TASK = '''
+UPDATE tbl_task
+SET
+ "status" = $status, "status_utc" = $now, "status_host" = $host, "status_msg" = $msg
+WHERE
+ ("gdid" = $gdid) AND ("status" = $observed)
+'''
+
+
+@dataclass(frozen=True, slots=True)
+class TaskStamp:
+    """Result of task invariant evaluation: a target status, short message and the id of the PRD rule that fired"""
+    status: int
+    msg: str
+    rule: str
+
+
+def evaluate_task(*, status: int, mode: int, now: datetime, sd_utc: datetime, ed_utc: datetime,
+                  has_antecedent: bool, ant_status: int | None, antecedent_success: bool,
+                  n: int, s: int, f: int, r: int, x: int, rc: int, grace: timedelta) -> TaskStamp | None:
+    """
+    Pure, total function of (task, slice aggregates, antecedent, now) -> new task status or None for "no change".
+    Implements rules R-NEW-* and R-RUN-* of memory.tasks.prd.md §4. Applies first matching rule; never returns the
+    current status (no-op suppression R-G3) and never touches terminal tasks (R-G1).
+    """
+    if status == sz.TASK_STATUS_CREATED:
+        if n == 0: return TaskStamp(sz.TASK_STATUS_BAD_REQUEST, "no slices", "R-NEW-1")
+        if now >= ed_utc: return TaskStamp(sz.TASK_STATUS_STALE, "expired before start", "R-NEW-2")
+        if has_antecedent:
+            if ant_status is None: return TaskStamp(sz.TASK_STATUS_STALE, "antecedent missing", "R-NEW-3")
+            if ant_status in (sz.TASK_STATUS_CREATED, sz.TASK_STATUS_RUNNING, sz.TASK_STATUS_RETRYING): return None  # R-NEW-5 wait
+            if antecedent_success and ant_status != sz.TASK_STATUS_SUCCEEDED:
+                return TaskStamp(sz.TASK_STATUS_STALE, "antecedent outcome", "R-NEW-4")
+        if now < sd_utc: return None  # R-NEW-6
+        return TaskStamp(sz.TASK_STATUS_RUNNING, "started", "R-NEW-7")
+
+    if status in (sz.TASK_STATUS_RUNNING, sz.TASK_STATUS_RETRYING):
+        if n == 0: return TaskStamp(sz.TASK_STATUS_BAD_REQUEST, "no slices", "R-RUN-1")
+        if s == n: return TaskStamp(sz.TASK_STATUS_SUCCEEDED, "all slices ok", "R-RUN-2")
+        if mode == sz.TASK_MODE_AUTOFAIL and f > 0: return TaskStamp(sz.TASK_STATUS_FAILED, "slice failed", "R-RUN-3")
+        if now >= ed_utc + grace and x == 0 and f == 0: return TaskStamp(sz.TASK_STATUS_STALE, "expired while running", "R-RUN-4")
+        if status == sz.TASK_STATUS_RUNNING and (r > 0 or f > 0 or rc > 1):
+            return TaskStamp(sz.TASK_STATUS_RETRYING, "retries/failures", "R-RUN-5")
+
+    return None  # R-RUN-6 / terminal
+
+#endregion
+
+
 class PgSGAMemory(SGAMemory):
     """
     Provides SGA memory implementation based on PG SQL backing store which keeps memory structures
@@ -102,6 +216,12 @@ class PgSGAMemory(SGAMemory):
         self._gdid: GDIDGenerator | None = None
         self._mutex_list_xlat = PgASTXlat(MUTEX_LIST_ALLOWED_FIELDS)
         self._slot_list_xlat = PgASTXlat(SLOT_LIST_ALLOWED_FIELDS)
+        # TID config (memory.tasks.prd.md §8)
+        self._tid_batch_size       = min(1000, max(1, config.as_int('tid_batch_size', 200)))
+        self._tid_cycle_budget_s   = max(1.0, config.as_float('tid_cycle_budget_sec', 30.0))
+        self._tid_grace            = timedelta(seconds=max(0.0, config.as_float('tid_expiry_grace_sec', 60.0)))
+        self._tid_statement_ms     = max(100, config.as_int('tid_statement_timeout_ms', 10000))
+        self._tid_cursor           = 0  # keyset cursor, instance-local state only
 
     @override
     async def __aenter__(self) -> IAsyncDaemonControl:
@@ -359,24 +479,94 @@ class PgSGAMemory(SGAMemory):
     #region *** TASKS ***
     @override
     async def ensure_task_invariants(self):
-        if not self.is_daemon_active: return
-        #todo Implement Invariants logic here
-        ...
+        """
+        TID: phase 1 reaps abandoned slices, phase 2 stamps task statuses from slice state in keyset-paged batches.
+        Uses only row locks with SKIP LOCKED (no mutexes) so any number of instances can run concurrently.
+        See memory.tasks.prd.md §6.
+        """
+        if not self.is_daemon_active or self._pgc is None: return
 
+        started = perf_counter()
+        examined = 0
+        stamped: dict[int, int] = {}
+        reaped = 0
+        try:
+            reaped = await self._tid_reap_slices(started)
+            while self.is_daemon_active and perf_counter() - started < self._tid_cycle_budget_s:
+                cnt = await self._tid_stamp_batch(stamped)
+                examined += cnt
+                if cnt < self._tid_batch_size: break
+            else:
+                if self.is_daemon_active:
+                    self._log.warning(f"TID cycle exceeded budget of {self._tid_cycle_budget_s} s")
+        except (asyncpg.exceptions.PostgresConnectionError, asyncpg.exceptions.QueryCanceledError,
+                asyncpg.exceptions.DeadlockDetectedError, asyncpg.exceptions.LockNotAvailableError,
+                OSError, TimeoutError) as err:
+            # temporary: next cycle redoes the work as the TID keeps no state beyond the cursor
+            self._log.warning(f"TID cycle aborted by temporary error: {err.__class__.__name__}: {err}")
+            return
+
+        elapsed_ms = (perf_counter() - started) * 1000
+        if examined or reaped or stamped:
+            self._log.info(f"TID cycle: examined={examined} stamped={stamped} reaped={reaped} in {elapsed_ms:.2f} ms")
+
+    async def _tid_reap_slices(self, started: float) -> int:
+        """Phase 1: fails/retries abandoned in-flight slices in bounded batches; returns the count reaped"""
+        assert self._pgc is not None
+        total = 0
+        host = self.chassis.host[:sz.ENTITY_ID_MAX_LEN]
+        while perf_counter() - started < self._tid_cycle_budget_s:
+            async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
+                async with conn.transaction():
+                    await conn.execute(f"SET LOCAL statement_timeout = {int(self._tid_statement_ms)}")
+                    now = await conn.fetchval("SELECT (now() AT TIME ZONE 'UTC')")
+                    rows = await conn.fetch(*bind(SQL_TID_REAP_SLICES + ' RETURNING s."gdid", s."g_task", s."status"',
+                                                  now=now, host=host, batch=self._tid_batch_size))
+            for row in rows:
+                self._log.info(f"TID reaped abandoned slice {row['gdid']} of task {row['g_task']} -> {row['status']}")
+            total += len(rows)
+            if len(rows) < self._tid_batch_size: break
+        return total
+
+    async def _tid_stamp_batch(self, stamped: dict[int, int]) -> int:
+        """
+        Phase 2: evaluates and stamps one page of tasks in one short transaction.
+        Returns the page size (a size below the batch size means the end of the key space, so the cursor wraps).
+        """
+        assert self._pgc is not None
+        host = self.chassis.host[:sz.ENTITY_ID_MAX_LEN]
+        async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
+            async with conn.transaction():
+                await conn.execute(f"SET LOCAL statement_timeout = {int(self._tid_statement_ms)}")
+                rows = await conn.fetch(*bind(SQL_TID_TASK_PAGE, cursor=self._tid_cursor, batch=self._tid_batch_size))
+                for row in rows:
+                    verdict = evaluate_task(
+                        status=row["status"], mode=row["mode"], now=row["now"],
+                        sd_utc=row["sd_utc"], ed_utc=row["ed_utc"],
+                        has_antecedent=row["g_antecedent"] is not None, ant_status=row["ant_status"],
+                        antecedent_success=row["antecedent_success"],
+                        n=row["n"], s=row["s"], f=row["f"], r=row["r"], x=row["x"], rc=row["rc"],
+                        grace=self._tid_grace)
+                    if verdict is None: continue
+
+                    res = await conn.execute(*bind(
+                        SQL_TID_STAMP_TASK, gdid=row["gdid"], observed=row["status"], status=verdict.status,
+                        now=row["now"], host=host, msg=verdict.msg[:sz.TASK_STATUS_MSG_MAX_LEN]))
+                    if res != "UPDATE 1": continue  # lost the race to kill/bad-request: whoever commits first wins
+
+                    stamped[verdict.status] = stamped.get(verdict.status, 0) + 1
+                    self._log.info(
+                        f"TID task {row['gdid']} ctag={row['ctag']} {row['status']}->{verdict.status} "
+                        f"[{verdict.rule}] `{verdict.msg}` N={row['n']} S={row['s']} F={row['f']} "
+                        f"R={row['r']} X={row['x']} C={row['c']}")
+
+        if len(rows) < self._tid_batch_size:
+            self._tid_cursor = 0
+        else:
+            self._tid_cursor = rows[-1]["gdid"]
+        return len(rows)
 
     # KEEP THIS at the end of the file ###################################################################
-
-    # List of task operations:
-    # ------------------------
-    # task_list(filter: str) -> list[TaskInfo]
-    # task_get(handle: TaskHandle) -> TaskInfo | None
-    # task_get_details(handle: TaskHandle) -> TaskDetails | None
-    # task_create(slices[]) -> TaskHandle
-    # task_slice_acquire() -> TaskSliceHandle
-    # task_slice_release_failed(handle: TaskSliceHandle, error: Exception)
-    # task_slice_release_success(handle: TaskSliceHandle, result: dict | None)
-    # task_set_bad_request(handle: TaskHandle, message: str, data: dict | None) -> bool
-    # task_kill(handle: TaskHandle, message: str, data: dict | None) -> bool
 
     #endregion
 
