@@ -74,7 +74,7 @@ class TaskInfo:
     """Start UTC date: task can not start before this date"""
 
     end_utc: datetime
-    """After this UTC date task would not run. If it has not started it will become"""
+    """After this UTC date task would not run. If it has not started it will become stale"""
 
     mode: int
     """Failure modes"""
@@ -230,13 +230,7 @@ class TaskCreateArgs:
     """Optional security principal id on behalf of which the task executes"""
 
     status_msg: str | None
-    """Optional status message for admin/debug purposes"""
-
-    status_data: dict | None
-    """
-    Status data, such as exception for terminal states, do not confuse with
-    task result which is stored in slices, this is just a status data for the task itself
-    """
+    """Optional status message for admin/debug purposes. You can set it even upon creation. Typically status is set on kill/invalid"""
 
     target_id: str
     """Target context ID, such as a FILE to process"""
@@ -253,7 +247,7 @@ class TaskCreateArgs:
 
     slices: list[SliceCreateArgs]
     """
-    List of task slices
+    List of task slices, at least one slice is required
     """
 
     def __post_init__(self):
@@ -262,8 +256,8 @@ class TaskCreateArgs:
           .is_str('app', True, 1, sz.APP_NAME_MAX_LEN) \
           .is_str('component', True, 1, sz.APP_COMPONENT_MAX_LEN) \
           .is_int('nice', True) \
-          .is_float('start_utc', True, 0) \
-          .is_float('end_utc', True, 0) \
+          .is_date('start_utc', True) \
+          .is_date('end_utc', True) \
           .test('End date must greater than start date', lambda v: v.target.end_utc > v.target.start_utc) \
           .test('Mode must be 0 (autofail) or 100 (manual)', lambda v: v.target.mode in (0, 100)) \
           .is_int('retry_limit', True, 0) \
@@ -272,18 +266,14 @@ class TaskCreateArgs:
           .is_bool('antecedent_success', True) \
           .is_str('principal_id', False, 1, sz.ENTITY_ID_MAX_LEN) \
           .is_str('status_msg', False, 1, sz.TASK_STATUS_MSG_MAX_LEN) \
-          .test(f'Status data must be a dict within entry count limit of {sz.TASK_ARGS_MAX_ENTRY_COUNT} or null',
-                lambda v: v.target.status_data is None or
-                         (isinstance(v.target.status_data, dict) and
-                         len(v.target.status_data) <= sz.TASK_ARGS_MAX_ENTRY_COUNT)) \
           .is_str('target_id', False, 1, sz.ENTITY_ID_MAX_LEN) \
           .test(f'Args must be a dict within entry count limit of {sz.TASK_ARGS_MAX_ENTRY_COUNT}',
                 lambda v: isinstance(v.target.args, dict) and
                            len(v.target.args) <= sz.TASK_ARGS_MAX_ENTRY_COUNT) \
           .is_str('create_component', True, 1, sz.APP_COMPONENT_MAX_LEN) \
-          .test(f'Slices must be a list of SliceCreateArgs up to {sz.TASK_MAX_SLICE_COUNT} entries',
+          .test(f'Slices must be a list of SliceCreateArgs with 1..{sz.TASK_MAX_SLICE_COUNT} entries',
                 lambda v: isinstance(v.target.slices, list) and
-                           len(v.target.slices) <= sz.TASK_MAX_SLICE_COUNT and
+                           1 <= len(v.target.slices) <= sz.TASK_MAX_SLICE_COUNT and
                            all(isinstance(s, TaskCreateArgs.SliceCreateArgs) for s in v.target.slices)) \
           .throw()
 
@@ -348,7 +338,7 @@ class TaskSliceInfo:
 
 
 @dataclass(frozen=True, slots=True)
-class TaskSliceDetailedInfo(TaskInfo):
+class TaskSliceDetailedInfo(TaskSliceInfo):
     """Provides read-only information about task slices with arguments and results"""
 
     args: dict
@@ -358,6 +348,15 @@ class TaskSliceDetailedInfo(TaskInfo):
     """Optional task slice execution result"""
 
 
+@dataclass(frozen=True, slots=True)
+class TaskAcquiredSlice:
+    """This read-only object represents an acquired slice for execution"""
+
+    task: TaskDetailedInfo
+    """Acquired task data"""
+
+    slice: TaskSliceDetailedInfo
+    """Acquired task slice data"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -623,12 +622,12 @@ class SGAMemory(AsyncDaemon):
         """
 
     @abstractmethod
-    async def task_slice_acquire(self, app: str, component: str) -> TaskSliceDetailedInfo | None:
+    async def task_slice_acquire(self, app: str, component: str) -> TaskAcquiredSlice | None:
         """
         Retrieves a slice of pending work for tasks scheduled to run by specific app and component.
         If None is returned - there is nothing pending to work on, otherwise the slice is acquired for execution
-        and you must pair the call with `task_slice_release_ok` or `task_slice_release_failed` to release the slice back
-        to SGA ASAP, within the task `slice_timeout_sec` (see `TaskSliceHandle.timeout`), otherwise the slice is
+        and you must pair the call with `task_slice_release_success` or `task_slice_release_failed` to release the slice back
+        to SGA ASAP, within the task `slice_timeout_sec`, otherwise the slice is
         considered abandoned and is failed/retried by the system.
 
         Only slices of tasks in RUNNING state (100/120) whose end date has not passed are eligible:
@@ -638,7 +637,7 @@ class SGAMemory(AsyncDaemon):
         """
 
     @abstractmethod
-    async def task_slice_release_failed(self, handle: TaskSliceHandle, message: str, error: Exception) -> None:
+    async def task_slice_release_failed(self, acquired: TaskAcquiredSlice, message: str, error: Exception) -> None:
         """
         Releases the slice back to SGA and marks it as failed. The outcome is decided atomically: if retries remain
         (`run_count <= task.retry_limit`) the slice goes to RETRYING (120) and is re-acquirable after back-off,
@@ -649,7 +648,7 @@ class SGAMemory(AsyncDaemon):
         """
 
     @abstractmethod
-    async def task_slice_release_success(self, handle: TaskSliceHandle, message: str, result: dict | None) -> None:
+    async def task_slice_release_success(self, acquired: TaskAcquiredSlice, message: str, result: dict | None) -> None:
         """
         Releases the slice back to SGA and marks it as completed successfully, so that it can stop being considered
         for future work. The result is set on a slice level if any.
