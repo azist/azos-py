@@ -120,6 +120,15 @@ class AsyncDaemon(AppComponent, IAsyncDaemonControl):
     def daemon_failure(self) -> object | None:
         return self._daemon_failure
 
+    def clear_daemon_failure(self) -> object | None:
+        """
+        Clears the last captured failure, e.g. when the daemon detects that the condition which caused it has healed.
+        Returns the cleared failure or None if there was none
+        """
+        was = self._daemon_failure
+        self._daemon_failure = None
+        return was
+
     @property
     def interval_s(self) -> float:
         """Controls how often the daemon fires its do_work(). Override to change the interval. Default is 5 seconds."""

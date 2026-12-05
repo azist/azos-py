@@ -26,7 +26,7 @@ from asyncio import Event
 from dataclasses import dataclass
 from datetime import datetime
 from random import uniform
-from typing import override
+from typing import Awaitable, Callable, override
 
 from azos.db.filters import Filter
 from azos.exceptions import Validol
@@ -536,30 +536,72 @@ class SGAMemory(AsyncDaemon):
         self._drop_expired_mutexes   = True == config.as_bool('drop_expired_mutexes', True)
         self._drop_expired_slots     = True == config.as_bool('drop_expired_slots', True)
         self._ensure_task_invariants = True == config.as_bool('ensure_task_invariants', True)
+        # Consecutive failures of one system step tolerated (logged as WARNING) before the error is leaked
+        self._max_step_failures = min(100, max(1, config.as_int('max_step_failures') or 5))
+        self._step_failures: dict[str, int] = {}
+        self._failed_step: str | None = None  # name of the step whose leaked error is held in `daemon_failure`
 
     @property
     @override
     def interval_s(self) -> float:
         return uniform(5, 5 + self._jitter_s)
 
-    # Throwing exceptions will bring whole daemon in failed state via base behavior
-    # Temporary implementation errors like SQL timeouts should be handled in derived classes,
-    # and only leaked here if permanent failure (such as malformed SQL) or Db failing X times in a row
+    # Each system step runs guarded by `_run_step`: temporary errors are logged and retried on the next cycle,
+    # permanent errors (see `_is_permanent_error`) or `max_step_failures` consecutive failures are leaked to the base
+    # daemon loop which logs them as CRITICAL and records `daemon_failure` (the loop keeps running)
     @override
     async def do_work(self, stop_event: Event) -> None:
         if stop_event.is_set(): return
 
         if self._drop_expired_mutexes:
-            await self.drop_expired_mutexes()
+            await self._run_step("drop_expired_mutexes", self.drop_expired_mutexes)
 
         if self._drop_expired_slots:
           if await self._random_delay(stop_event, 1.0, 3.5): return
-          await self.drop_expired_slots()
+          await self._run_step("drop_expired_slots", self.drop_expired_slots)
 
         # this is a TaskInvariantDaemon-like work, but we do it here for simplicity and to avoid another daemon
         if self._ensure_task_invariants:
           if await self._random_delay(stop_event, 1.0, 3.5): return
-          await self.ensure_task_invariants()
+          await self._run_step("ensure_task_invariants", self.ensure_task_invariants)
+
+    async def _run_step(self, name: str, step: Callable[[], Awaitable[None]]) -> None:
+        """
+        Runs one system step tolerating temporary failures: an error is logged as WARNING and swallowed unless
+        it is permanent or the step has failed `max_step_failures` times in a row, then it is re-raised
+        (and the counter restarts so a sustained outage escalates once per `max_step_failures` cycles).
+        A successful run resets the counter and, if this very step is the one whose error is held in `daemon_failure`,
+        clears it (a success of another step does not clear a failure it did not cause).
+        """
+        try:
+            await step()
+        except Exception as err:
+            if self._is_permanent_error(err):
+                self._failed_step = name
+                raise
+            cnt = self._step_failures.get(name, 0) + 1
+            if cnt >= self._max_step_failures:
+                self._step_failures[name] = 0
+                self._failed_step = name
+                raise
+            self._step_failures[name] = cnt
+            self._log.warning(f"{name} failed ({cnt}/{self._max_step_failures}): {err.__class__.__name__}: {err}")
+            return
+
+        was = self._step_failures.pop(name, 0)
+        if self._failed_step == name:
+            self._failed_step = None
+            self.clear_daemon_failure()
+            self._log.info(f"{name} recovered, daemon failure cleared")
+        elif was:
+            self._log.info(f"{name} recovered after {was} consecutive failure(s)")
+
+    def _is_permanent_error(self, err: Exception) -> bool:
+        """
+        True for errors which can not heal by retrying, so they are leaked immediately instead of after
+        `max_step_failures` cycles. Base recognizes programming errors; override to add storage-specific ones
+        """
+        return isinstance(err, (AssertionError, TypeError, AttributeError, KeyError, NameError, NotImplementedError))
 
 
     #region ### System Behaviors ###
@@ -567,21 +609,21 @@ class SGAMemory(AsyncDaemon):
     async def drop_expired_mutexes(self):
         """
         Drops all mutexes that reached past EOL and never released.
-        Handle temp errors yourself and only leak out permanent failures
+        Just let errors leak: the caller (`_run_step`) handles temporary vs permanent failures
         """
 
     @abstractmethod
     async def drop_expired_slots(self):
         """
         Drops all slots that reached past EOL and never deleted.
-        Handle temp errors yourself and only leak out permanent failures
+        Just let errors leak: the caller (`_run_step`) handles temporary vs permanent failures
         """
 
     @abstractmethod
     async def ensure_task_invariants(self):
         """
         TID - TaskInvariantDaemon: Ensures that all tasks in SGA are in a valid state, e.g. slices that are abandoned are failed, etc.
-        Handle temp errors yourself and only leak out permanent failures
+        Just let errors leak: the caller (`_run_step`) handles temporary vs permanent failures
         """
     #endregion
 

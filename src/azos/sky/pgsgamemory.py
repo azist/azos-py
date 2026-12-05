@@ -217,10 +217,10 @@ class PgSGAMemory(SGAMemory):
         self._mutex_list_xlat = PgASTXlat(MUTEX_LIST_ALLOWED_FIELDS)
         self._slot_list_xlat = PgASTXlat(SLOT_LIST_ALLOWED_FIELDS)
         # TID config (memory.tasks.prd.md §8)
-        self._tid_batch_size       = min(1000, max(1, config.as_int('tid_batch_size', 200)))
-        self._tid_cycle_budget_s   = max(1.0, config.as_float('tid_cycle_budget_sec', 30.0))
-        self._tid_grace            = timedelta(seconds=max(0.0, config.as_float('tid_expiry_grace_sec', 60.0)))
-        self._tid_statement_ms     = max(100, config.as_int('tid_statement_timeout_ms', 10000))
+        self._tid_batch_size       = min(1000, max(1, config.as_int('tid_batch_size') or 200))
+        self._tid_cycle_budget_s   = max(1.0, config.as_float('tid_cycle_budget_sec') or 30.0)
+        self._tid_grace            = timedelta(seconds=max(0.0, config.as_float('tid_expiry_grace_sec') or 60.0))
+        self._tid_statement_ms     = max(100, config.as_int('tid_statement_timeout_ms') or 10000)
         self._tid_cursor           = 0  # keyset cursor, instance-local state only
 
     @override
@@ -235,6 +235,14 @@ class PgSGAMemory(SGAMemory):
         await super().__aexit__(exc_type, exc_val, exc_tb)
         self._pgc = None
         self._gdid = None
+
+    @override
+    def _is_permanent_error(self, err: Exception) -> bool:
+        # 42xxx: malformed SQL, undefined table/column, insufficient privilege; 28xxx: bad credentials
+        return super()._is_permanent_error(err) or isinstance(err, (
+            asyncpg.exceptions.SyntaxOrAccessError,
+            asyncpg.exceptions.InvalidAuthorizationSpecificationError,
+        ))
 
     #region *** MUTEX ***
     @override
@@ -482,29 +490,22 @@ class PgSGAMemory(SGAMemory):
         """
         TID: phase 1 reaps abandoned slices, phase 2 stamps task statuses from slice state in keyset-paged batches.
         Uses only row locks with SKIP LOCKED (no mutexes) so any number of instances can run concurrently.
-        See memory.tasks.prd.md §6.
+        Errors leak to `_run_step`: an aborted cycle is safe as the TID keeps no state beyond the cursor and
+        every batch is its own transaction. See memory.tasks.prd.md §6.
         """
         if not self.is_daemon_active or self._pgc is None: return
 
         started = perf_counter()
         examined = 0
         stamped: dict[int, int] = {}
-        reaped = 0
-        try:
-            reaped = await self._tid_reap_slices(started)
-            while self.is_daemon_active and perf_counter() - started < self._tid_cycle_budget_s:
-                cnt = await self._tid_stamp_batch(stamped)
-                examined += cnt
-                if cnt < self._tid_batch_size: break
-            else:
-                if self.is_daemon_active:
-                    self._log.warning(f"TID cycle exceeded budget of {self._tid_cycle_budget_s} s")
-        except (asyncpg.exceptions.PostgresConnectionError, asyncpg.exceptions.QueryCanceledError,
-                asyncpg.exceptions.DeadlockDetectedError, asyncpg.exceptions.LockNotAvailableError,
-                OSError, TimeoutError) as err:
-            # temporary: next cycle redoes the work as the TID keeps no state beyond the cursor
-            self._log.warning(f"TID cycle aborted by temporary error: {err.__class__.__name__}: {err}")
-            return
+        reaped = await self._tid_reap_slices(started)
+        while self.is_daemon_active and perf_counter() - started < self._tid_cycle_budget_s:
+            cnt = await self._tid_stamp_batch(stamped)
+            examined += cnt
+            if cnt < self._tid_batch_size: break
+        else:
+            if self.is_daemon_active:
+                self._log.warning(f"TID cycle exceeded budget of {self._tid_cycle_budget_s} s")
 
         elapsed_ms = (perf_counter() - started) * 1000
         if examined or reaped or stamped:
