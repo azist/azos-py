@@ -98,6 +98,16 @@ def test_close_timeout_terminates_01():
     assert pool.terminated
 
 
+def test_get_pool_timeouts_case_insensitive_01():
+    """Pool lookup normalizes the name like registration does (stripped, lower-cased)"""
+    from azos.db.pgconnector import _PoolEntry
+    pgc = _bare_connector()
+    t = _t(acquire_timeout=7)
+    pgc._pools["sga-memory"] = _PoolEntry(pool=None, timeouts=t)
+    assert pgc.get_pool_timeouts("SGA-Memory") is t
+    assert pgc.get_pool_timeouts("  sga-memory ") is t
+
+
 def test_get_pool_timeouts_unknown_01():
     """Unknown pool name raises ValueError"""
     pgc = _bare_connector()

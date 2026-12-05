@@ -10,6 +10,7 @@ from datetime import date, datetime, time
 from decimal import Decimal
 from uuid import UUID
 from typing import Any, Callable, override
+from urllib.parse import quote
 import json
 import re
 import ast
@@ -30,6 +31,10 @@ from azos.utils import unzone
 
 
 CONFIG_SECTION = "pg-sql-chassis"
+
+# Boot-time ctree connection timeouts (seconds): the config DB must respond fast or fail fast
+CTREE_CONNECT_TIMEOUT_SEC = 30  # int: asyncpg.connect() types `timeout` as int
+CTREE_COMMAND_TIMEOUT_SEC = 30.0
 
 # Tokenizer for PostgreSQL lexical structure. Skipped constructs are matched first (leftmost wins), so
 # a `$name` inside of them is never seen by the `name` alternative. Bodies use the unrolled-loop form
@@ -265,10 +270,14 @@ class PgSqlCtreeChassisDescriptorFactory(ChassisDescriptorFactory):
                 host = evar(config.get(CONFIG_SECTION, "host", fallback="127.0.0.1")) or "127.0.0.1"
                 port = evar(config.get(CONFIG_SECTION, "port", fallback="5432")) or "5432"
 
-                url = f"postgresql://{user}:{password}@{host}:{port}/{database}"
+                # URL-escape the components which may contain reserved chars such as `@ : / # %`
+                auth = quote(user or "", safe="")
+                if password:
+                    auth += ":" + quote(password, safe="")
+                url = f"postgresql://{auth}@{host}:{port}/{quote(database or '', safe='')}"
 
             # Pass only DSN, avoiding parameter conflicts
-            return await asyncpg.connect(dsn=url)
+            return await asyncpg.connect(dsn=url, timeout=CTREE_CONNECT_TIMEOUT_SEC, command_timeout=CTREE_COMMAND_TIMEOUT_SEC)
         except Exception as e:
             raise AzosError(
                 message=f"Unable to establish PgSql connection to ctree db as specified in `[{CONFIG_SECTION}]`",
@@ -570,11 +579,11 @@ class PgConnector(AppComponent):
         t = timeouts
         return await asyncpg.create_pool(dsn=pool_config.as_str("dsn"),
                                          min_size=pool_config.as_int("min-size") or 0,
-                                         max_size=pool_config.as_int("max-size") or 2,
+                                         max_size=pool_config.as_int("max-size") or 5,
                                          timeout=t.connect,
                                          command_timeout=t.command,
                                          server_settings=t.server_settings() or None,
-                                         max_queries=pool_config.as_int("max-queries") or 500,
+                                         max_queries=pool_config.as_int("max-queries") or 20_000,
                                          max_inactive_connection_lifetime=t.inactive_lifetime or 0,  # 0 = asyncpg never closes idle
                                          init=self._init_connection)
 
@@ -609,7 +618,7 @@ class PgConnector(AppComponent):
             print(f"Doctor count: {cnt}")
         ```
 
-        :param name: The name of the connection pool.
+        :param name: The name of the connection pool (case-insensitive).
         :return: An async context manager resolving to an active asyncpg.Connection instance.
         :raises ValueError: If no connection pool is found for the given name.
         """
@@ -617,23 +626,25 @@ class PgConnector(AppComponent):
         if not self._active:
             raise RuntimeError("get_connection() on closed PgConnector")
 
-        entry = self._pools.get(name, None)
-
-        if entry is None:
-            raise ValueError(f"No connection pool named: `{name}`")
-
+        entry = self._get_entry(name)
         return entry.pool.acquire(timeout=entry.timeouts.acquire)
 
 
     def get_pool_timeouts(self, name: str) -> PgPoolTimeouts:
         """
         Returns the effective timeouts of the named pool (see `PgPoolTimeouts` for config keys, defaults and limits).
+        :param name: The name of the connection pool (case-insensitive).
         :raises ValueError: If no connection pool is configured with the given name.
         """
-        entry = self._pools.get(name, None)
+        return self._get_entry(name).timeouts
+
+
+    def _get_entry(self, name: str) -> _PoolEntry:
+        """Looks up a pool entry by name normalized the same way as on registration (stripped, lower-cased)"""
+        entry = self._pools.get((name or "").strip().lower(), None)
         if entry is None:
             raise ValueError(f"No connection pool named: `{name}`")
-        return entry.timeouts
+        return entry
 
 
 class _FoldSigns(ast.NodeTransformer):
