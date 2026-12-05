@@ -126,6 +126,8 @@ WHERE
 # Phase 2: a page of non-terminal tasks (keyset by gdid - no starvation) with slice aggregates (lock-free read of slices)
 # and antecedent status (NULL when there is no antecedent or it does not exist - told apart by g_antecedent).
 # Row-locks ONLY task rows with SKIP LOCKED. DB clock is the only clock used.
+# NO KEY UPDATE (not UPDATE): the stamp changes no key, and it does not conflict with FK `KEY SHARE` locks
+# taken on the task row by slice inserts/deletes (memory.tasks.prd.md §6.3 deadlock-freedom argument).
 SQL_TID_TASK_PAGE = '''
 SELECT
   t."gdid", t."ctag", t."status", t."mode", t."sd_utc", t."ed_utc",
@@ -151,7 +153,7 @@ WHERE
 ORDER BY
   t."gdid"
 LIMIT $batch
-FOR UPDATE OF t SKIP LOCKED
+FOR NO KEY UPDATE OF t SKIP LOCKED
 '''
 
 # Stamps the task status. The `status = $observed` guard never overwrites concurrent kill/bad-request/other writers.
