@@ -83,9 +83,9 @@ class _HangingPool:
         self.terminated = True
 
 
-def _bare_connector(timeouts: dict[str, PgPoolTimeouts]) -> PgConnector:
+def _bare_connector() -> PgConnector:
     pgc = object.__new__(PgConnector)
-    pgc._timeouts = timeouts
+    pgc._pools = {}
     pgc._log = type("L", (), {"warning": lambda self, m: None})()
     return pgc
 
@@ -93,13 +93,13 @@ def _bare_connector(timeouts: dict[str, PgPoolTimeouts]) -> PgConnector:
 def test_close_timeout_terminates_01():
     """A pool which does not close within `close-timeout` is terminated"""
     pool = _HangingPool()
-    pgc = _bare_connector({"p": _t(close_timeout=0.1)})
-    asyncio.run(pgc._close_pool("p", pool))
+    pgc = _bare_connector()
+    asyncio.run(pgc._close_pool("p", pool, _t(close_timeout=0.1)))
     assert pool.terminated
 
 
 def test_get_pool_timeouts_unknown_01():
     """Unknown pool name raises ValueError"""
-    pgc = _bare_connector({})
+    pgc = _bare_connector()
     with pytest.raises(ValueError):
         pgc.get_pool_timeouts("nope")

@@ -461,6 +461,13 @@ class PgPoolTimeouts:
         return result
 
 
+@dataclasses.dataclass(frozen=True, slots=True)
+class _PoolEntry:
+    """An open asyncpg pool together with its effective timeouts"""
+    pool: asyncpg.pool.Pool
+    timeouts: PgPoolTimeouts
+
+
 @knownas("PgConnector")
 class PgConnector(AppComponent):
     """
@@ -475,8 +482,7 @@ class PgConnector(AppComponent):
         super().__init__(chassis, director=director)
 
         self._cfg = config.clone()
-        self._pools = {}
-        self._timeouts: dict[str, PgPoolTimeouts] = {}
+        self._pools: dict[str, _PoolEntry] = {}
         self._log = LogStrand(self.__class__.__name__)
         self._active = False
 
@@ -510,9 +516,9 @@ class PgConnector(AppComponent):
                 if name in self._pools:
                     raise ValueError(f"Duplicate connection pool name: {name}")
 
-                self._timeouts[name] = PgPoolTimeouts.from_config(pool_config)
-                pool = await self._create_pool(name, pool_config)
-                self._pools[name] = pool
+                timeouts = PgPoolTimeouts.from_config(pool_config)
+                pool = await self._create_pool(name, pool_config, timeouts)
+                self._pools[name] = _PoolEntry(pool, timeouts)
         except Exception:
             await self._close_all_pools()
             raise
@@ -526,14 +532,13 @@ class PgConnector(AppComponent):
         """
         Internal helper to safely close all established connection pools.
         """
-        for name, pool in list(self._pools.items()):
+        for name, entry in list(self._pools.items()):
             try:
-                await self._close_pool(name, pool)
+                await self._close_pool(name, entry.pool, entry.timeouts)
             except Exception:
                 # suppress exceptions during teardown to continue closing others
                 self._log.error("Pool close leaked", exc_info=True)
         self._pools.clear()
-        self._timeouts.clear()
 
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
@@ -552,18 +557,17 @@ class PgConnector(AppComponent):
         await conn.set_type_codec("jsonb", encoder=json_encode, decoder=json.loads, schema="pg_catalog")
 
 
-    async def _create_pool(self, name: str, pool_config: Descriptor) -> asyncpg.pool.Pool:
+    async def _create_pool(self, name: str, pool_config: Descriptor, timeouts: PgPoolTimeouts) -> asyncpg.pool.Pool:
         """
         Create a new connection pool for the given name and configuration.
         Override this method to use a custom connection pool creation logic if needed.
 
-        Timeouts are pre-parsed from `pool_config` into `self.get_pool_timeouts(name)`, see `PgPoolTimeouts`.
-
         :param name: The name of the connection pool.
         :param pool_config: The configuration descriptor for the pool.
+        :param timeouts: Timeouts pre-parsed from `pool_config`, see `PgPoolTimeouts`.
         :return: An asyncpg.pool.Pool instance.
         """
-        t = self.get_pool_timeouts(name)
+        t = timeouts
         return await asyncpg.create_pool(dsn=pool_config.as_str("dsn"),
                                          min_size=pool_config.as_int("min-size") or 0,
                                          max_size=pool_config.as_int("max-size") or 2,
@@ -575,16 +579,16 @@ class PgConnector(AppComponent):
                                          init=self._init_connection)
 
 
-    async def _close_pool(self, name: str, pool: asyncpg.pool.Pool):
+    async def _close_pool(self, name: str, pool: asyncpg.pool.Pool, timeouts: PgPoolTimeouts):
         """
         Close an existing connection pool.
         Override this method to use a custom connection pool teardown logic if needed (e.g. for GCP Connector).
 
         :param name: The name of the connection pool.
         :param pool: The asyncpg.pool.Pool instance.
+        :param timeouts: Timeouts of the pool, `timeouts.close` bounds the graceful close.
         """
-        t = self._timeouts.get(name)
-        timeout = t.close if t is not None else None
+        timeout = timeouts.close
         try:
             await asyncio.wait_for(pool.close(), timeout)
         except TimeoutError:
@@ -613,12 +617,12 @@ class PgConnector(AppComponent):
         if not self._active:
             raise RuntimeError("get_connection() on closed PgConnector")
 
-        pool = self._pools.get(name, None)
+        entry = self._pools.get(name, None)
 
-        if pool is None:
+        if entry is None:
             raise ValueError(f"No connection pool named: `{name}`")
 
-        return pool.acquire(timeout=self._timeouts[name].acquire)
+        return entry.pool.acquire(timeout=entry.timeouts.acquire)
 
 
     def get_pool_timeouts(self, name: str) -> PgPoolTimeouts:
@@ -626,10 +630,10 @@ class PgConnector(AppComponent):
         Returns the effective timeouts of the named pool (see `PgPoolTimeouts` for config keys, defaults and limits).
         :raises ValueError: If no connection pool is configured with the given name.
         """
-        t = self._timeouts.get(name)
-        if t is None:
+        entry = self._pools.get(name, None)
+        if entry is None:
             raise ValueError(f"No connection pool named: `{name}`")
-        return t
+        return entry.timeouts
 
 
 class _FoldSigns(ast.NodeTransformer):
