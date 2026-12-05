@@ -384,6 +384,83 @@ class PgSqlCtreeChassisDescriptorFactory(ChassisDescriptorFactory):
             ) from e
 
 
+def _cfg_timeout(cfg: Descriptor, key: str, default: float | None, lo: float, hi: float,
+                 off: float | None = None) -> float | None:
+    """
+    Reads a timeout in seconds from pool config:
+      - value absent -> `default`
+      - value > 0    -> clamped to [lo, hi]
+      - value <= 0   -> `off` (None = no timeout)
+    """
+    val = cfg.as_float(key)
+    if val is None: return default
+    if val <= 0: return off
+    return min(hi, max(lo, val))
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class PgPoolTimeouts:
+    """
+    All timeouts of one connection pool, in seconds; None means "no timeout".
+    Config: absent = default; > 0 = clamped to limits; <= 0 = no timeout.
+    Client-side timeouts are enforced by asyncpg/asyncio; server-side ones are Postgres session settings
+    passed at connect via `server_settings`: absent = not sent (server default applies), <= 0 = sent as 0 (disabled).
+
+    | config key                    | default | limits       | enforced by / meaning                                           |
+    |-------------------------------|---------|--------------|-----------------------------------------------------------------|
+    | `connect-timeout`             | 10.5    | 0.1..300     | client: establishing one new connection                         |
+    | `command-timeout`             | 30      | 0.1..86400   | client: default for every fetch/execute/BEGIN/COMMIT; on expiry |
+    |                               |         |              | asyncpg cancels the query on the server and raises TimeoutError |
+    | `acquire-timeout`             | 30      | 0.1..3600    | client: waiting for a free pool connection (also used by asyncpg|
+    |                               |         |              | as the release timeout, which runs the connection reset)        |
+    | `close-timeout`               | 30      | 0.1..600     | client: graceful pool close, then the pool is terminated        |
+    | `inactive-lifetime`           | 45.5    | 1..86400     | client: idle pooled connection is closed after this             |
+    | `statement-timeout`           | not set | 0.001..86400 | server: `statement_timeout`                                     |
+    | `lock-timeout`                | not set | 0.001..86400 | server: `lock_timeout`                                          |
+    | `idle-in-transaction-timeout` | not set | 0.001..86400 | server: `idle_in_transaction_session_timeout`                   |
+    | `idle-session-timeout`        | not set | 0.001..86400 | server: `idle_session_timeout` (PG 14+)                         |
+    """
+    connect: float | None = 10.5
+    command: float | None = 30.0
+    acquire: float | None = 30.0
+    close: float | None = 30.0
+    inactive_lifetime: float | None = 45.5
+    # server-side: None = not sent, 0.0 = sent as disabled
+    statement: float | None = None
+    lock: float | None = None
+    idle_in_transaction: float | None = None
+    idle_session: float | None = None
+
+    # config key -> (attribute, Postgres setting)
+    SERVER_SETTINGS = {
+        "statement-timeout":           ("statement",           "statement_timeout"),
+        "lock-timeout":                ("lock",                "lock_timeout"),
+        "idle-in-transaction-timeout": ("idle_in_transaction", "idle_in_transaction_session_timeout"),
+        "idle-session-timeout":        ("idle_session",        "idle_session_timeout"),
+    }
+
+    @classmethod
+    def from_config(cls, cfg: Descriptor) -> "PgPoolTimeouts":
+        server = {attr: _cfg_timeout(cfg, key, None, 0.001, 86400, off=0.0) for key, (attr, _) in cls.SERVER_SETTINGS.items()}
+        return cls(
+            connect=_cfg_timeout(cfg, "connect-timeout", 10.5, 0.1, 300),
+            command=_cfg_timeout(cfg, "command-timeout", 30.0, 0.1, 86400),
+            acquire=_cfg_timeout(cfg, "acquire-timeout", 30.0, 0.1, 3600),
+            close=_cfg_timeout(cfg, "close-timeout", 30.0, 0.1, 600),
+            inactive_lifetime=_cfg_timeout(cfg, "inactive-lifetime", 45.5, 1, 86400),
+            **server,
+        )
+
+    def server_settings(self) -> dict[str, str]:
+        """Postgres session settings in milliseconds for the configured server-side timeouts (0 = disabled)"""
+        result = {}
+        for attr, setting in self.SERVER_SETTINGS.values():
+            val = getattr(self, attr)
+            if val is not None:
+                result[setting] = str(int(round(val * 1000)))
+        return result
+
+
 @knownas("PgConnector")
 class PgConnector(AppComponent):
     """
@@ -399,6 +476,7 @@ class PgConnector(AppComponent):
 
         self._cfg = config.clone()
         self._pools = {}
+        self._timeouts: dict[str, PgPoolTimeouts] = {}
         self._log = LogStrand(self.__class__.__name__)
         self._active = False
 
@@ -432,6 +510,7 @@ class PgConnector(AppComponent):
                 if name in self._pools:
                     raise ValueError(f"Duplicate connection pool name: {name}")
 
+                self._timeouts[name] = PgPoolTimeouts.from_config(pool_config)
                 pool = await self._create_pool(name, pool_config)
                 self._pools[name] = pool
         except Exception:
@@ -454,6 +533,7 @@ class PgConnector(AppComponent):
                 # suppress exceptions during teardown to continue closing others
                 self._log.error("Pool close leaked", exc_info=True)
         self._pools.clear()
+        self._timeouts.clear()
 
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
@@ -477,16 +557,21 @@ class PgConnector(AppComponent):
         Create a new connection pool for the given name and configuration.
         Override this method to use a custom connection pool creation logic if needed.
 
+        Timeouts are pre-parsed from `pool_config` into `self.get_pool_timeouts(name)`, see `PgPoolTimeouts`.
+
         :param name: The name of the connection pool.
         :param pool_config: The configuration descriptor for the pool.
         :return: An asyncpg.pool.Pool instance.
         """
+        t = self.get_pool_timeouts(name)
         return await asyncpg.create_pool(dsn=pool_config.as_str("dsn"),
                                          min_size=pool_config.as_int("min-size") or 0,
                                          max_size=pool_config.as_int("max-size") or 2,
-                                         timeout=pool_config.as_float("timeout") or 10.5,
+                                         timeout=t.connect,
+                                         command_timeout=t.command,
+                                         server_settings=t.server_settings() or None,
                                          max_queries=pool_config.as_int("max-queries") or 500,
-                                         max_inactive_connection_lifetime=pool_config.as_float("inactive-lifetime") or 45.5,
+                                         max_inactive_connection_lifetime=t.inactive_lifetime or 0,  # 0 = asyncpg never closes idle
                                          init=self._init_connection)
 
 
@@ -498,7 +583,14 @@ class PgConnector(AppComponent):
         :param name: The name of the connection pool.
         :param pool: The asyncpg.pool.Pool instance.
         """
-        await pool.close()
+        t = self._timeouts.get(name)
+        timeout = t.close if t is not None else None
+        try:
+            await asyncio.wait_for(pool.close(), timeout)
+        except TimeoutError:
+            # asyncpg terminates the pool itself when close() is cancelled; terminate() is idempotent
+            self._log.warning(f"Pool `{name}` did not close gracefully within {timeout} s, terminated")
+            pool.terminate()
 
 
     def get_connection(self, name: str) -> asyncpg.pool.PoolAcquireContext:
@@ -526,7 +618,18 @@ class PgConnector(AppComponent):
         if pool is None:
             raise ValueError(f"No connection pool named: `{name}`")
 
-        return pool.acquire()
+        return pool.acquire(timeout=self._timeouts[name].acquire)
+
+
+    def get_pool_timeouts(self, name: str) -> PgPoolTimeouts:
+        """
+        Returns the effective timeouts of the named pool (see `PgPoolTimeouts` for config keys, defaults and limits).
+        :raises ValueError: If no connection pool is configured with the given name.
+        """
+        t = self._timeouts.get(name)
+        if t is None:
+            raise ValueError(f"No connection pool named: `{name}`")
+        return t
 
 
 class _FoldSigns(ast.NodeTransformer):
