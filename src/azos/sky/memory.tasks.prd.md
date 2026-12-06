@@ -90,8 +90,11 @@ For one task, over its slices (`WHERE g_task = :task.gdid`):
 Invariant of aggregates: `N = S + F + R + X + C`.
 
 ### 2.4 Time
-All timestamps are **UTC `timestamp` (without tz)**. `now` = UTC wall clock of the database (`now() AT TIME ZONE 'UTC'` / DB `TimeZone=UTC`).
-Never `timestamptz`. All time comparisons in the TID use the **DB clock**, not the daemon host clock.
+All timestamps are **UTC `timestamp` (without tz)**. Never `timestamptz`.
+`now` = **`Ambient.utc_now()`** of the calling host (naive UTC), passed to SQL as a parameter (`$now`). It is the **sole clock source**:
+the DB server clock (`now()`, `current_timestamp`, ...) is **never** used, neither in SQL nor in Python. Every write and every comparison
+(TID, acquire, release, task-level calls, mutexes, slots) uses `Ambient` time; one `now` is captured per transaction/batch.
+Hosts run NTP; inter-host skew (≤ ~0.5 s) is acceptable as all time windows (`slice_timeout_sec`, `grace`, back-off, `sd/ed`) are far coarser (D16).
 
 ---
 
@@ -259,7 +262,8 @@ Workers may die while holding a slice (`status = 100`), which would pin a task i
 so staleness is derived by joining the owning task: `slice.status = 100 AND now - slice.start_utc > task.slice_timeout_sec`.
 Reaper applies **the same atomic transition as §5.1** (120 or 500) with `status_msg = 'abandoned'`, using `FOR UPDATE SKIP LOCKED` on the slice row.
 `tbl_task.slice_timeout_sec` is set **at task creation** and is the same for all slices of the task (D10); it must be the maximum legitimate
-slice runtime, as slices have no heartbeat/lease. A late `release_ok/failed` from a revived worker must be rejected (see §7.3 guard).
+slice runtime, as slices have no heartbeat/lease. In practice it is a coarse emergency "control rod" (expected 120+ min), so
+inter-host clock skew needs no tolerance margin (D16). A late `release_ok/failed` from a revived worker must be rejected (see §7.3 guard).
 
 ### 5.4 Creation contract
 Task row **and all its slices** are inserted in **one transaction**. Slice initial state: `status = 0`, `run_count = 0`, `start_utc = NULL`,
@@ -333,6 +337,14 @@ Decisions on *transient* facts (`C`, `X`, `R` counts alone) only produce **no-op
 - Pick slices with `status = 0`, or `status = 120 AND now >= status_utc + backoff(run_count)`.
 - Match `task.app = :app AND task.cmp = :cmp`; order by `task.nice` (then `task.sd_utc`, `slice.seq`).
 - Lock with `FOR UPDATE OF slice SKIP LOCKED`; set `status = 100, run_count = run_count + 1, start_utc = now, start_host, status_utc = now, status_host`.
+
+**Status values are SQL literals, never parameters.** Slice candidates are found via the partial index
+`idx_taskslice_queue ("status", "status_utc") WHERE "status" IN (0, 100, 120)` (see `memory.pg.sql`). Postgres uses a partial index
+only when the planner can *prove* the query predicate implies the index predicate. A literal such as `s."status" IN (0, 120)`
+(or an f-string constant like `{sz.SLICE_STATUS_RETRYING}`) is provable; a bound parameter (`s."status" = ANY($statuses)`) is not,
+because asyncpg prepared statements may run with a generic plan built before parameter values are known, which silently degrades
+to a full scan of `tbl_taskslice`. Bind only true variables (`$now`, `$app`, `$cmp`, `$batch`, ids). The same rule applies to task status
+predicates against `idx_task_active` (`WHERE "status" IN (0, 100, 120)`), and for consistency to release (§7.3) and all other task/slice SQL.
 
 ### 7.2 Task terminal ⇒ slices frozen
 Once a task is terminal (incl. 400/550) acquire never picks its slices (7.1). The TID does **not** cascade statuses to leftover slices (they remain `0/120/100`
@@ -431,5 +443,6 @@ Both are SGA API methods taking a `TaskHandle` (`g_task`); neither is ever issue
 | D13 | `400` and `550` are set only by the task-level SGA calls `task_set_bad_request` / `task_kill`; the TID never writes `550` and writes `400` only for "no slices" (was Q6). | §7.5. |
 | D14 | Terminal exception details of a task (`task_set_bad_request`/`task_kill`) are stored in `tbl_task.status_data` (`jsonb`); `status_msg` is only a short summary (≤ 64 chars). | Error details do not fit 64 chars; `status_data` exists in the DDL for exactly this. |
 | D15 | Authorization of `task_kill` / `task_set_bad_request` callers (not modelled in the memory layer) will be protected by Azos permissions when we add them |
+| D16 | `Ambient.utc_now()` is the sole clock; the DB server clock is never used. No skew tolerance on the reaper. | `sd_utc`/`ed_utc` come from the creating host anyway; `Ambient` is controllable (own NTP) and mockable in tests; NTP skew (≤ 0.5 s) is negligible against `slice_timeout_sec` (120+ min expected) and `grace`. |
 
 

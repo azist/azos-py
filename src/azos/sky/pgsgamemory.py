@@ -125,14 +125,13 @@ WHERE
 
 # Phase 2: a page of non-terminal tasks (keyset by gdid - no starvation) with slice aggregates (lock-free read of slices)
 # and antecedent status (NULL when there is no antecedent or it does not exist - told apart by g_antecedent).
-# Row-locks ONLY task rows with SKIP LOCKED. DB clock is the only clock used.
+# Row-locks ONLY task rows with SKIP LOCKED. No DB clock: `now` is evaluated in Python from `Ambient.utc_now()`.
 # NO KEY UPDATE (not UPDATE): the stamp changes no key, and it does not conflict with FK `KEY SHARE` locks
 # taken on the task row by slice inserts/deletes (memory.tasks.prd.md §6.3 deadlock-freedom argument).
 SQL_TID_TASK_PAGE = '''
 SELECT
   t."gdid", t."ctag", t."status", t."mode", t."sd_utc", t."ed_utc",
   t."g_antecedent", t."antecedent_success", an."status" AS "ant_status",
-  (now() AT TIME ZONE 'UTC') AS "now",
   ag."n", ag."s", ag."f", ag."r", ag."x", ag."c", ag."rc"
 FROM
   tbl_task t
@@ -511,10 +510,10 @@ class PgSGAMemory(SGAMemory):
         """Phase 1: fails/retries one bounded batch of abandoned in-flight slices; returns the count reaped"""
         assert self._pgc is not None
         host = self.chassis.host[:sz.ENTITY_ID_MAX_LEN]
+        now = Ambient.utc_now()
         async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
             async with conn.transaction():
                 await conn.execute(f"SET LOCAL statement_timeout = {int(self._tid_statement_ms)}")
-                now = await conn.fetchval("SELECT (now() AT TIME ZONE 'UTC')")
                 rows = await conn.fetch(*bind(SQL_TID_REAP_SLICES + ' RETURNING s."gdid", s."g_task", s."status"',
                                               now=now, host=host, batch=self._tid_batch_size))
         for row in rows:
@@ -528,13 +527,14 @@ class PgSGAMemory(SGAMemory):
         """
         assert self._pgc is not None
         host = self.chassis.host[:sz.ENTITY_ID_MAX_LEN]
+        now = Ambient.utc_now()  # one `now` per batch: used both to evaluate and to stamp
         async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
             async with conn.transaction():
                 await conn.execute(f"SET LOCAL statement_timeout = {int(self._tid_statement_ms)}")
                 rows = await conn.fetch(*bind(SQL_TID_TASK_PAGE, cursor=self._tid_cursor, batch=self._tid_batch_size))
                 for row in rows:
                     verdict = evaluate_task(
-                        status=row["status"], mode=row["mode"], now=row["now"],
+                        status=row["status"], mode=row["mode"], now=now,
                         sd_utc=row["sd_utc"], ed_utc=row["ed_utc"],
                         has_antecedent=row["g_antecedent"] is not None, ant_status=row["ant_status"],
                         antecedent_success=row["antecedent_success"],
@@ -544,7 +544,7 @@ class PgSGAMemory(SGAMemory):
 
                     res = await conn.execute(*bind(
                         SQL_TID_STAMP_TASK, gdid=row["gdid"], observed=row["status"], status=verdict.status,
-                        now=row["now"], host=host, msg=verdict.msg[:sz.TASK_STATUS_MSG_MAX_LEN]))
+                        now=now, host=host, msg=verdict.msg[:sz.TASK_STATUS_MSG_MAX_LEN]))
                     if res != "UPDATE 1": continue  # lost the race to kill/bad-request: whoever commits first wins
 
                     stamped[verdict.status] = stamped.get(verdict.status, 0) + 1
