@@ -26,7 +26,7 @@ from asyncio import Event
 from dataclasses import dataclass
 from datetime import datetime
 from random import uniform
-from typing import override
+from typing import Awaitable, Callable, override
 
 from azos.db.filters import Filter
 from azos.exceptions import Validol
@@ -35,6 +35,17 @@ from azos.chassis import AppChassis, AppComponent
 from azos.daemons import AsyncDaemon
 from azos.descriptor import Descriptor
 import azos.sky.constraints as sz
+
+
+@dataclass(frozen=True, slots=True)
+class TaskHandle:
+    """Identifies a distributed task in SGA, used by task-level calls such as kill/bad request"""
+
+    g_task: int
+    """Unique task id assigned at creation"""
+
+    ctag: str
+    """UUID assigned at creation which can be used for log correlation"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,7 +74,7 @@ class TaskInfo:
     """Start UTC date: task can not start before this date"""
 
     end_utc: datetime
-    """After this UTC date task would not run. If it has not started it will become"""
+    """After this UTC date task would not run. If it has not started it will become stale"""
 
     mode: int
     """Failure modes"""
@@ -97,6 +108,10 @@ class TaskInfo:
 
     args_snippet: str
     """Argument snippet for display purposes"""
+
+    def to_handle(self) -> TaskHandle:
+        """Converts info to handle object"""
+        return TaskHandle(self.gdid, self.ctag)
 
 
 @dataclass(frozen=True, slots=True)
@@ -132,14 +147,6 @@ class TaskDetailedInfo(TaskInfo):
 
 
 
-@dataclass(frozen=True, slots=True)
-class TaskHandle:
-    """Controls a distributed task as a whole in SGA, used by task-level calls such as kill/bad request"""
-    g_task: int
-    """Unique task id assigned at creation"""
-
-    ctag: str
-    """UUID assigned at creation which can be used for log correlation"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,14 +163,17 @@ class TaskCreateArgs:
         unique g_slice to the slice
         """
 
+        title: str
+        """Task slice title for admin UI"""
+
         args:  dict
         """Task Slice arguments"""
 
         def __post_init__(self):
             Validol(self) \
+                .is_str('title', True, 1, sz.TASK_TITLE_MAX_LEN) \
                 .test('Args must be a dict within entry count limit', lambda v: isinstance(v.target.args, dict) and len(v.target.args) <= sz.TASK_ARGS_MAX_ENTRY_COUNT) \
                 .throw()
-
 
 
     title: str
@@ -193,7 +203,7 @@ class TaskCreateArgs:
     retry_limit: int
     """
     How many times the failing slices will be tried to re-run before aborting the slice
-    If 0 then no automatic retries are attempted, if 1 then one retry is attempted, etc.
+    If 0 then no automatic retries are attempted, if 1 then one retry is attempted, etc. Max `TASK_SLICE_MAX_RETRIES`
     """
 
     slice_timeout_sec: int
@@ -220,13 +230,7 @@ class TaskCreateArgs:
     """Optional security principal id on behalf of which the task executes"""
 
     status_msg: str | None
-    """Optional status message for admin/debug purposes"""
-
-    status_data: dict | None
-    """
-    Status data, such as exception for terminal states, do not confuse with
-    task result which is stored in slices, this is just a status data for the task itself
-    """
+    """Optional status message for admin/debug purposes. You can set it even upon creation. Typically status is set on kill/invalid"""
 
     target_id: str
     """Target context ID, such as a FILE to process"""
@@ -242,56 +246,117 @@ class TaskCreateArgs:
 
 
     slices: list[SliceCreateArgs]
+    """
+    List of task slices, at least one slice is required
+    """
 
     def __post_init__(self):
         Validol(self) \
           .is_str('title', True, 1, sz.TASK_TITLE_MAX_LEN) \
           .is_str('app', True, 1, sz.APP_NAME_MAX_LEN) \
           .is_str('component', True, 1, sz.APP_COMPONENT_MAX_LEN) \
-          .is_int('nice', True) \
-          .is_float('start_utc', True, 0) \
-          .is_float('end_utc', True, 0) \
+          .is_int('nice', True, sz.TASK_NICE_MIN, sz.TASK_NICE_MAX) \
+          .is_date('start_utc', True) \
+          .is_date('end_utc', True) \
           .test('End date must greater than start date', lambda v: v.target.end_utc > v.target.start_utc) \
           .test('Mode must be 0 (autofail) or 100 (manual)', lambda v: v.target.mode in (0, 100)) \
-          .is_int('retry_limit', True, 0) \
+          .is_int('retry_limit', True, 0, sz.TASK_SLICE_MAX_RETRIES) \
           .is_int('slice_timeout_sec', True, 1, sz.TASK_SLICE_TIMEOUT_MAX_SEC) \
           .is_int('g_antecedent', False, 1) \
           .is_bool('antecedent_success', True) \
           .is_str('principal_id', False, 1, sz.ENTITY_ID_MAX_LEN) \
           .is_str('status_msg', False, 1, sz.TASK_STATUS_MSG_MAX_LEN) \
-          .test(f'Status data must be a dict within entry count limit of {sz.TASK_ARGS_MAX_ENTRY_COUNT} or null',
-                lambda v: v.target.status_data is None or
-                         (isinstance(v.target.status_data, dict) and
-                         len(v.target.status_data) <= sz.TASK_ARGS_MAX_ENTRY_COUNT)) \
           .is_str('target_id', False, 1, sz.ENTITY_ID_MAX_LEN) \
           .test(f'Args must be a dict within entry count limit of {sz.TASK_ARGS_MAX_ENTRY_COUNT}',
                 lambda v: isinstance(v.target.args, dict) and
                            len(v.target.args) <= sz.TASK_ARGS_MAX_ENTRY_COUNT) \
           .is_str('create_component', True, 1, sz.APP_COMPONENT_MAX_LEN) \
-          .test(f'Slices must be a list of SliceCreateArgs up to {sz.TASK_MAX_SLICE_COUNT} entries',
+          .test(f'Slices must be a list of SliceCreateArgs with 1..{sz.TASK_MAX_SLICE_COUNT} entries',
                 lambda v: isinstance(v.target.slices, list) and
-                           len(v.target.slices) <= sz.TASK_MAX_SLICE_COUNT and
+                           1 <= len(v.target.slices) <= sz.TASK_MAX_SLICE_COUNT and
                            all(isinstance(s, TaskCreateArgs.SliceCreateArgs) for s in v.target.slices)) \
           .throw()
 
 
+@dataclass(frozen=True, slots=True)
+class TaskSliceHandle:
+    """Identifies distributed task slice in SGA akin to a distributed memory task pointer"""
 
+    g_task: int
+    """Task Gdid"""
+
+    ctag: str
+    """Task UUID assigned at creation which can be used for log correlation"""
+
+    g_slice: int
+    """Task Slice gdid"""
 
 
 @dataclass(frozen=True, slots=True)
-class TaskSliceHandle:
-    """Controls distributed task slice in SGA akin to a distributed memory task pointer"""
+class TaskSliceInfo:
+    """Provides read-only information about task slices"""
+
+    gdid: int
+    """Unique task slice id"""
+
     g_task: int
-    g_slice: int
-    trace_uuid: str
+    """Unique task id"""
+
+    ctag: str
+    """Task UUID assigned at creation which can be used for log correlation"""
+
     seq: int
-    caption: str
-    app: str
-    component: str
-    runas: str
-    timeout: float  # Max run time in seconds: tbl_task.slice_timeout_sec, after which the slice is deemed abandoned
-    args: Descriptor
-    run_count: int  # Execution attempt number (1 = first) assigned at acquire; used to reject stale releases
+    """Slice list sequence number within the parent task"""
+
+    title: str
+    """Slice title used for admin/UI"""
+
+    start_host: str
+    """Host name that started latest execution"""
+
+    start_utc: datetime | None
+    """The UTC timestamp when latest exec started, None if the slice has never been started"""
+
+    status: int
+    """Task slice status"""
+
+    status_host: str
+    """Host name that set the status"""
+
+    status_msg: str | None
+    """Optional status message"""
+
+    status_utc: datetime
+    """The UTC timestamp as of which status is set"""
+
+    run_count: int
+    """How many times the slice execution has been tried to run"""
+
+    def to_handle(self) -> TaskSliceHandle:
+        """Converts info to handle object"""
+        return TaskSliceHandle(self.g_task, self.ctag, self.gdid)
+
+
+@dataclass(frozen=True, slots=True)
+class TaskSliceDetailedInfo(TaskSliceInfo):
+    """Provides read-only information about task slices with arguments and results"""
+
+    args: dict
+    """Task slice arguments"""
+
+    result: dict | None
+    """Optional task slice execution result"""
+
+
+@dataclass(frozen=True, slots=True)
+class TaskAcquiredSlice:
+    """This read-only object represents an acquired slice for execution"""
+
+    task: TaskDetailedInfo
+    """Acquired task data"""
+
+    slice: TaskSliceDetailedInfo
+    """Acquired task slice data"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -471,73 +536,141 @@ class SGAMemory(AsyncDaemon):
         self._drop_expired_mutexes   = True == config.as_bool('drop_expired_mutexes', True)
         self._drop_expired_slots     = True == config.as_bool('drop_expired_slots', True)
         self._ensure_task_invariants = True == config.as_bool('ensure_task_invariants', True)
+        # Consecutive failures of one system step tolerated (logged as WARNING) before the error is leaked
+        self._max_step_failures = min(100, max(1, config.as_int('max_step_failures') or 5))
+        self._step_failures: dict[str, int] = {}
+        self._failed_step: str | None = None  # name of the step whose leaked error is held in `daemon_failure`
 
     @property
     @override
     def interval_s(self) -> float:
-        return uniform(10, 10 + self._jitter_s)
+        return uniform(5, 5 + self._jitter_s)
 
+    # Each system step runs guarded by `_run_step`: temporary errors are logged and retried on the next cycle,
+    # permanent errors (see `_is_permanent_error`) or `max_step_failures` consecutive failures are leaked to the base
+    # daemon loop which logs them as CRITICAL and records `daemon_failure` (the loop keeps running)
     @override
     async def do_work(self, stop_event: Event) -> None:
         if stop_event.is_set(): return
 
         if self._drop_expired_mutexes:
-            await self.drop_expired_mutexes()
+            await self._run_step("drop_expired_mutexes", self.drop_expired_mutexes)
 
         if self._drop_expired_slots:
-          if await self._random_delay(stop_event): return
-          await self.drop_expired_slots()
+          if await self._random_delay(stop_event, 1.0, 3.5): return
+          await self._run_step("drop_expired_slots", self.drop_expired_slots)
 
         # this is a TaskInvariantDaemon-like work, but we do it here for simplicity and to avoid another daemon
         if self._ensure_task_invariants:
-          if await self._random_delay(stop_event, 1.5, 7.5): return
-          await self.ensure_task_invariants()
+          if await self._random_delay(stop_event, 1.0, 3.5): return
+          await self._run_step("ensure_task_invariants", self.ensure_task_invariants)
+
+    async def _run_step(self, name: str, step: Callable[[], Awaitable[None]]) -> None:
+        """
+        Runs one system step tolerating temporary failures: an error is logged as WARNING and swallowed unless
+        it is permanent or the step has failed `max_step_failures` times in a row, then it is re-raised
+        (and the counter restarts so a sustained outage escalates once per `max_step_failures` cycles).
+        A successful run resets the counter and, if this very step is the one whose error is held in `daemon_failure`,
+        clears it (a success of another step does not clear a failure it did not cause).
+        """
+        try:
+            await step()
+        except Exception as err:
+            if self._is_permanent_error(err):
+                self._failed_step = name
+                raise
+            cnt = self._step_failures.get(name, 0) + 1
+            if cnt >= self._max_step_failures:
+                self._step_failures[name] = 0
+                self._failed_step = name
+                raise
+            self._step_failures[name] = cnt
+            self._log.warning(f"{name} failed ({cnt}/{self._max_step_failures}): {err.__class__.__name__}: {err}")
+            return
+
+        was = self._step_failures.pop(name, 0)
+        if self._failed_step == name:
+            self._failed_step = None
+            self.clear_daemon_failure()
+            self._log.info(f"{name} recovered, daemon failure cleared")
+        elif was:
+            self._log.info(f"{name} recovered after {was} consecutive failure(s)")
+
+    def _is_permanent_error(self, err: Exception) -> bool:
+        """
+        True for errors which can not heal by retrying, so they are leaked immediately instead of after
+        `max_step_failures` cycles. Base recognizes programming errors; override to add storage-specific ones
+        """
+        return isinstance(err, (AssertionError, TypeError, AttributeError, KeyError, NameError, NotImplementedError))
 
 
     #region ### System Behaviors ###
     @abstractmethod
     async def drop_expired_mutexes(self):
-        """Drops all mutexes that reached past EOL and never released"""
+        """
+        Drops all mutexes that reached past EOL and never released.
+        Just let errors leak: the caller (`_run_step`) handles temporary vs permanent failures
+        """
 
     @abstractmethod
     async def drop_expired_slots(self):
-        """Drops all slots that reached past EOL and never deleted"""
+        """
+        Drops all slots that reached past EOL and never deleted.
+        Just let errors leak: the caller (`_run_step`) handles temporary vs permanent failures
+        """
 
     @abstractmethod
     async def ensure_task_invariants(self):
-        """TID - TaskInvariantDaemon: Ensures that all tasks in SGA are in a valid state, e.g. slices that are abandoned are failed, etc"""
+        """
+        TID - TaskInvariantDaemon: Ensures that all tasks in SGA are in a valid state, e.g. slices that are abandoned are failed, etc.
+        Just let errors leak: the caller (`_run_step`) handles temporary vs permanent failures
+        """
     #endregion
 
 
     #region #### TASKS ####
     @abstractmethod
-    async def task_get_list(self, filter: Filter) -> list[TaskInfo]:
+    async def task_list(self, filter: Filter) -> list[TaskInfo]:
         """
         Returns a list of tasks in SGA, optionally filtered by filter expression which is processed using ast.
         This is a lightweight call that does not return task arguments or status data.
         """
 
     @abstractmethod
-    async def task_get_info(self, g_task: int, details: bool = False) -> TaskInfo | TaskDetailedInfo | None:
+    async def task_info(self, handle: TaskHandle, details: bool = False) -> TaskInfo | TaskDetailedInfo | None:
         """
         Returns read-only information about a task, or None if the task does not exist.
-        This is a lightweight call that does not return task arguments or status data.
+        This is a lightweight call that may or may not return task arguments or status data.
+        """
+
+    @abstractmethod
+    async def task_slice_list(self, handle: TaskHandle) -> list[TaskSliceInfo] | None:
+        """
+        Returns a list of task slices for task. None if such task is not found
+        """
+
+    @abstractmethod
+    async def task_slice_info(self, handle: TaskSliceHandle, details: bool = False) -> TaskSliceInfo | TaskSliceDetailedInfo | None:
+        """
+        Returns read-only information about a task slice, or None if the task slice does not exist.
+        This is a lightweight call that may or may not return task slice arguments or status data.
         """
 
     @abstractmethod
     async def task_create(self, args: TaskCreateArgs) -> TaskHandle | None:
         """
         Creates a new task in SGA. Returns a handle to the task or None if the system is shutting down.
-        The task is created in PENDING state (0) and is not yet eligible for execution until its start date arrives.
+        The task is created in CREATED state (0) and is not eligible for execution until the task invariant daemon moves it
+        into RUNNING (100) once its start date arrives and its antecedent (if any) allows (memory.tasks.prd.md §4.1).
         """
 
     @abstractmethod
-    async def task_slice_acquire(self, app: str, component: str) -> TaskSliceHandle | None:
+    async def task_slice_acquire(self, app: str, component: str) -> TaskAcquiredSlice | None:
         """
         Retrieves a slice of pending work for tasks scheduled to run by specific app and component.
         If None is returned - there is nothing pending to work on, otherwise the slice is acquired for execution
-        and you must pair the call with `task_slice_release_ok` or `task_slice_release_failed` to release the slice back
-        to SGA ASAP, within the task `slice_timeout_sec` (see `TaskSliceHandle.timeout`), otherwise the slice is
+        and you must pair the call with `task_slice_release_success` or `task_slice_release_failed` to release the slice back
+        to SGA ASAP, within the task `slice_timeout_sec`, otherwise the slice is
         considered abandoned and is failed/retried by the system.
 
         Only slices of tasks in RUNNING state (100/120) whose end date has not passed are eligible:
@@ -547,7 +680,7 @@ class SGAMemory(AsyncDaemon):
         """
 
     @abstractmethod
-    async def task_slice_release_failed(self, handle: TaskSliceHandle, error: Exception) -> None:
+    async def task_slice_release_failed(self, acquired: TaskAcquiredSlice, message: str, error: Exception) -> None:
         """
         Releases the slice back to SGA and marks it as failed. The outcome is decided atomically: if retries remain
         (`run_count <= task.retry_limit`) the slice goes to RETRYING (120) and is re-acquirable after back-off,
@@ -558,7 +691,7 @@ class SGAMemory(AsyncDaemon):
         """
 
     @abstractmethod
-    async def task_slice_release_success(self, handle: TaskSliceHandle, result: dict | None) -> None:
+    async def task_slice_release_success(self, acquired: TaskAcquiredSlice, message: str, result: dict | None) -> None:
         """
         Releases the slice back to SGA and marks it as completed successfully, so that it can stop being considered
         for future work. The result is set on a slice level if any.
@@ -617,7 +750,7 @@ class SGAMemory(AsyncDaemon):
     #region ### RAM Slots ###
 
     @abstractmethod
-    async def ram_slot_list(self, filter: Filter) -> list[RamSlotInfo]
+    async def ram_slot_list(self, filter: Filter) -> list[RamSlotInfo]:
        """
         Returns a list of ram slots in SGA, optionally filtered by filter expression which is processed using ast.
        """

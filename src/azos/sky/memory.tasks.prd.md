@@ -5,7 +5,7 @@
 | **Status** | Draft v2 — open questions resolved (§12/§13); ready for implementation |
 | **Area** | `azos.sky` — SGA Distributed Memory, Task layer |
 | **Source of truth (schema)** | [memory.pg.sql](./memory.pg.sql) — `tbl_task`, `tbl_taskslice` |
-| **API surface** | [sgamemory.py](./sgamemory.py) — `task_slice_acquire`, `task_slice_release_ok`, `task_slice_release_failed` |
+| **API surface** | [sgamemory.py](./sgamemory.py) — `task_slice_acquire`, `task_slice_release_success`, `task_slice_release_failed` |
 | **Impl target** | [pgsgamemory.py](./pgsgamemory.py) |
 
 ---
@@ -21,6 +21,11 @@ inspects slices and *stamps* (`UPDATE`s) the `status` of `tbl_task` so that it i
 This document extracts the rules, derived from `status` / date columns of **both** tables, that the TID must enforce, and the
 concurrency contract (`FOR UPDATE SKIP LOCKED`, no mutexes, no advisory locks, no `tbl_mutex`) that makes the TID and workers safe to run in many instances concurrently.
 
+While we could use some storage-specific functionality like `NOTIFY` in PgSQL, we want to keep our logical solution
+storage-agnostic so we could implement task memory in a polyglot style in future.
+
+> The default implementation is PgSQL version >= 16 and we concentrate on this tech for the rest of this document
+
 ### Goals
 
 - G1. Define a **deterministic, total** function: *(task row, slice rows, antecedent row, now) → target task status*.
@@ -35,7 +40,7 @@ concurrency contract (`FOR UPDATE SKIP LOCKED`, no mutexes, no advisory locks, n
 - Purging/retention of terminal tasks and slices.
 - Admin UX for kill / manual stop / slice reset (only their *interaction* with the TID is specified).
 - Returning a task result (a task has none by design).
-- New columns, indexes or DDL changes. `memory.pg.sql` states DBAs must not alter it; this PRD works within it.
+- New columns or DDL changes beyond the two partial indexes of §6.2 / §5.3 (`idx_task_active`, `idx_taskslice_queue`). `memory.pg.sql` states DBAs must not alter it.
 
 ---
 
@@ -85,8 +90,11 @@ For one task, over its slices (`WHERE g_task = :task.gdid`):
 Invariant of aggregates: `N = S + F + R + X + C`.
 
 ### 2.4 Time
-All timestamps are **UTC `timestamp` (without tz)**. `now` = UTC wall clock of the database (`now() AT TIME ZONE 'UTC'` / DB `TimeZone=UTC`).
-Never `timestamptz`. All time comparisons in the TID use the **DB clock**, not the daemon host clock.
+All timestamps are **UTC `timestamp` (without tz)**. Never `timestamptz`.
+`now` = **`Ambient.utc_now()`** of the calling host (naive UTC), passed to SQL as a parameter (`$now`). It is the **sole clock source**:
+the DB server clock (`now()`, `current_timestamp`, ...) is **never** used, neither in SQL nor in Python. Every write and every comparison
+(TID, acquire, release, task-level calls, mutexes, slots) uses `Ambient` time; one `now` is captured per transaction/batch.
+Hosts run NTP; inter-host skew (≤ ~0.5 s) is acceptable as all time windows (`slice_timeout_sec`, `grace`, back-off, `sd/ed`) are far coarser (D16).
 
 ---
 
@@ -254,7 +262,8 @@ Workers may die while holding a slice (`status = 100`), which would pin a task i
 so staleness is derived by joining the owning task: `slice.status = 100 AND now - slice.start_utc > task.slice_timeout_sec`.
 Reaper applies **the same atomic transition as §5.1** (120 or 500) with `status_msg = 'abandoned'`, using `FOR UPDATE SKIP LOCKED` on the slice row.
 `tbl_task.slice_timeout_sec` is set **at task creation** and is the same for all slices of the task (D10); it must be the maximum legitimate
-slice runtime, as slices have no heartbeat/lease. A late `release_ok/failed` from a revived worker must be rejected (see §7.3 guard).
+slice runtime, as slices have no heartbeat/lease. In practice it is a coarse emergency "control rod" (expected 120+ min), so
+inter-host clock skew needs no tolerance margin (D16). A late `release_success/failed` from a revived worker must be rejected (see §7.3 guard).
 
 ### 5.4 Creation contract
 Task row **and all its slices** are inserted in **one transaction**. Slice initial state: `status = 0`, `run_count = 0`, `start_utc = NULL`,
@@ -269,8 +278,12 @@ Hence R-NEW-1 can only legitimately fire on a malformed/foreign-inserted task.
 ### 6.1 Cycle
 Each cycle (period default 15 s; jittered ±20 %), per TID instance:
 
-1. **Phase 1 – slice reaper** (§5.3), bounded batch.
-2. **Phase 2 – task stamping**, repeated in bounded batches until a batch returns fewer than `batch_size` rows or cycle time budget is exhausted.
+1. **Phase 1 – slice reaper** (§5.3), one bounded batch.
+2. **Phase 2 – task stamping**, one keyset page of `batch_size` tasks (§6.2).
+
+No looping within a cycle and no cycle time budget: the daemon loop is the loop and the keyset cursor carries over between cycles,
+so a full sweep of live tasks takes ~`ceil(live tasks / batch_size)` cycles. Status latency is acceptable by design (eventual consistency);
+raise `batch_size` for large live task counts. Each cycle is two short transactions, so other daemon steps are never delayed and stop is prompt.
 
 ### 6.2 Task batch selection — keyset, not `ORDER BY status_utc`
 Rule R-G3 means unchanged waiting tasks keep an old `status_utc`; ordering by it with `LIMIT` would **starve** newer tasks behind permanently
@@ -278,7 +291,7 @@ waiting ones. Therefore:
 
 - Page by primary key: `WHERE gdid > :cursor AND status IN (0,100,120) ORDER BY gdid LIMIT :batch`.
 - Cursor is TID-instance-local memory; wraps to `0` after an empty page. Start of day / restart ⇒ cursor `0`.
-- No new index (PK suffices; DBA constraint).
+- Served by the partial index `idx_task_active (gdid) WHERE status IN (0,100,120)`: walks only live tasks, never the terminal history.
 
 ### 6.3 Locking contract (**no mutex**)
 
@@ -325,13 +338,21 @@ Decisions on *transient* facts (`C`, `X`, `R` counts alone) only produce **no-op
 - Match `task.app = :app AND task.cmp = :cmp`; order by `task.nice` (then `task.sd_utc`, `slice.seq`).
 - Lock with `FOR UPDATE OF slice SKIP LOCKED`; set `status = 100, run_count = run_count + 1, start_utc = now, start_host, status_utc = now, status_host`.
 
+**Status values are SQL literals, never parameters.** Slice candidates are found via the partial index
+`idx_taskslice_queue ("status", "status_utc") WHERE "status" IN (0, 100, 120)` (see `memory.pg.sql`). Postgres uses a partial index
+only when the planner can *prove* the query predicate implies the index predicate. A literal such as `s."status" IN (0, 120)`
+(or an f-string constant like `{sz.SLICE_STATUS_RETRYING}`) is provable; a bound parameter (`s."status" = ANY($statuses)`) is not,
+because asyncpg prepared statements may run with a generic plan built before parameter values are known, which silently degrades
+to a full scan of `tbl_taskslice`. Bind only true variables (`$now`, `$app`, `$cmp`, `$batch`, ids). The same rule applies to task status
+predicates against `idx_task_active` (`WHERE "status" IN (0, 100, 120)`), and for consistency to release (§7.3) and all other task/slice SQL.
+
 ### 7.2 Task terminal ⇒ slices frozen
 Once a task is terminal (incl. 400/550) acquire never picks its slices (7.1). The TID does **not** cascade statuses to leftover slices (they remain `0/120/100`
 as historical evidence). Slice reaper (§5.3) **does** still process abandoned in-flight slices of terminal tasks (cheap, keeps data coherent).
 
 ### 7.3 Release guard
-`release_ok/failed` must `UPDATE ... WHERE gdid = :g_slice AND status = 100 AND run_count = :handle.run_count`
-(handle needs the `run_count` it acquired with — **change to `TaskSliceHandle`**, see §10) so that a worker whose slice was reaped & re-acquired
+`release_success/failed` must `UPDATE ... WHERE gdid = :g_slice AND status = 100 AND run_count = :acquired.slice.run_count`
+(the release takes the `TaskAcquiredSlice` returned by acquire, whose `slice.run_count` is the attempt it acquired, see §10) so that a worker whose slice was reaped & re-acquired
 cannot overwrite the newer attempt. 0 rows updated ⇒ log and drop.
 
 ### 7.4 Absorbing slice states
@@ -359,7 +380,6 @@ Both are SGA API methods taking a `TaskHandle` (`g_task`); neither is ever issue
 |---|---|---|
 | `tid.period_sec` | 15 | cycle period (±20 % jitter) |
 | `tid.batch_size` | 200 | tasks per transaction |
-| `tid.cycle_budget_sec` | 30 | max time per cycle |
 | `tid.expiry_grace_sec` | 60 | `grace` of R-RUN-4 |
 | `slice.backoff_base_sec` / `slice.backoff_cap_sec` | 5 / 300 | back-off (§5.2) |
 | `tid.statement_timeout_ms` | 10000 | session timeouts |
@@ -372,13 +392,13 @@ Both are SGA API methods taking a `TaskHandle` (`g_task`); neither is ever issue
   `expired before start`, `expired while running`, `antecedent missing`, `antecedent outcome`, `no slices`, `abandoned` (slice). `400`/`550` messages are supplied by the caller of `task_set_bad_request` / `task_kill`.
 - Log every stamp (structured, see APM logging) at INFO with `ctag` as correlation, old→new status, rule id (`R-RUN-3`…), `N/S/F/R/X/C`.
 - Counters per cycle: tasks examined / stamped per target status / skipped-locked / cycle duration / slices reaped.
-- WARN if a cycle exceeds its budget or `skipped-locked` ratio is persistently high.
+- WARN if `skipped-locked` ratio is persistently high.
 
 ---
 
 ## 10. Required follow-ups on existing code (found during analysis)
 
-1. ✅ (done in API stubs) `TaskSliceHandle` ([sgamemory.py](./sgamemory.py)) gets `run_count` for the release guard (§7.3); its `timeout` is sourced from `tbl_task.slice_timeout_sec`.
+1. ✅ (done in API) Releases take the `TaskAcquiredSlice` returned by acquire ([sgamemory.py](./sgamemory.py)); the release guard (§7.3) uses its `slice.run_count`, so `TaskSliceHandle` needs no `run_count`. The slice timeout is the task's `slice_timeout_sec` (`acquired.task.slice_timeout_sec`).
 2. ✅ (done in API stubs) New `TaskHandle`, `task_set_bad_request`, `task_kill` (§7.5); acquire/release docstrings updated to the contracts of §5.1, §7.1, §7.3.
 3. ✅ (done in DDL) `tbl_task.slice_timeout_sec` with check constraint; antecedent comment contradiction fixed; slice `120`/`500`/`run_count` semantics documented.
 4. ⏳ Implementation in [pgsgamemory.py](./pgsgamemory.py): acquire gating (§7.1), atomic release classification (§5.1), reaper (§5.3), task batch (§6), the two terminal calls (§7.5).
@@ -413,7 +433,7 @@ Both are SGA API methods taking a `TaskHandle` (`g_task`); neither is ever issue
 | D3 | TID gates `0 → 100`; acquire requires task `100/120`. | Gives `sd_utc`/antecedent/stale logic one owner. Cost: start latency ≤ one cycle. |
 | D4 | Unusable antecedent ⇒ **600 STALE** (not 500). | The task itself never ran; matches "deleted antecedent ⇒ stale". |
 | D5 | Running task past `ed_utc` ⇒ 600 only if nothing in flight and no permanent failures; else wait / manual. | Keeps manual-mode contract; avoids killing live work. |
-| D6 | Keyset paging by `gdid`, no new index. | Avoids starvation; honors the "no indexes" rule. |
+| D6 | Keyset paging by `gdid` over partial index `idx_task_active`; slice queue via partial `idx_taskslice_queue (status, status_utc)`. | Avoids starvation and full scans of terminal history. |
 | D7 | Zero slices ⇒ **400** by TID. | An empty task would otherwise vacuously "succeed". |
 | D8 | `ed_utc` = "do not start after"; never a deadline for in-flight work (was Q1). | Task not started by `ed_utc` becomes `600`. |
 | D9 | No cascade of task terminal status to slices; unstarted slices stay `0` (was Q3). | They never ran; the history stays truthful. |
@@ -423,5 +443,6 @@ Both are SGA API methods taking a `TaskHandle` (`g_task`); neither is ever issue
 | D13 | `400` and `550` are set only by the task-level SGA calls `task_set_bad_request` / `task_kill`; the TID never writes `550` and writes `400` only for "no slices" (was Q6). | §7.5. |
 | D14 | Terminal exception details of a task (`task_set_bad_request`/`task_kill`) are stored in `tbl_task.status_data` (`jsonb`); `status_msg` is only a short summary (≤ 64 chars). | Error details do not fit 64 chars; `status_data` exists in the DDL for exactly this. |
 | D15 | Authorization of `task_kill` / `task_set_bad_request` callers (not modelled in the memory layer) will be protected by Azos permissions when we add them |
+| D16 | `Ambient.utc_now()` is the sole clock; the DB server clock is never used. No skew tolerance on the reaper. | `sd_utc`/`ed_utc` come from the creating host anyway; `Ambient` is controllable (own NTP) and mockable in tests; NTP skew (≤ 0.5 s) is negligible against `slice_timeout_sec` (120+ min expected) and `grace`. |
 
 

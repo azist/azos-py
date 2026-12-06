@@ -4,9 +4,12 @@ Provides `PgSGAMemory` implementing `SGAMemory` base class using Postgres SQL
 Copyright (C) 2020 - 2026 Azist, MIT License
 """
 
-from datetime import timedelta
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime, timedelta
 from time import perf_counter
 from typing import override
+from uuid import uuid4
 
 import asyncpg
 
@@ -19,7 +22,11 @@ from azos.descriptor import Descriptor
 from azos.exceptions import AzosError
 from azos.gdid8 import GDIDGenerator
 import azos.sky.constraints as sz
-from azos.sky.sgamemory import MutexHandle, MutexInfo, MutexSetArgs, RamSlotData, RamSlotGetArgs, RamSlotInfo, RamSlotSetArgs, SGAMemory
+from azos.sky.sgamemory import (
+    MutexHandle, MutexInfo, MutexSetArgs, RamSlotData, RamSlotGetArgs, RamSlotInfo, RamSlotSetArgs, SGAMemory,
+    TaskAcquiredSlice, TaskCreateArgs, TaskDetailedInfo, TaskHandle, TaskInfo,
+    TaskSliceDetailedInfo, TaskSliceHandle, TaskSliceInfo,
+)
 
 
 # Name of the PgConnector pool used for SGA memory operations
@@ -90,6 +97,312 @@ SQL_SLOT_DROP_EXPIRED = '''WITH deleted AS (DELETE FROM tbl_slot WHERE "end_utc"
 SELECT count(*) FROM deleted'''
 
 
+#region *** TASK SQL ***
+# Status values are SQL literals, never parameters, so the planner can prove partial index predicates (memory.tasks.prd.md §7.1)
+
+# Max length of `TaskInfo.args_snippet` (a prefix of task args JSON text)
+TASK_ARGS_SNIPPET_LEN = 128
+
+# Task columns as `TaskInfo` fields (DB names aliased to dataclass names)
+_SQL_TASK_COLS = f'''"gdid", "ctag", "title", "app", "cmp" AS "component", "nice", "sd_utc" AS "start_utc", "ed_utc" AS "end_utc",
+"mode", "retry_limit", "slice_timeout_sec", "g_antecedent", "antecedent_success", "principal_id",
+"status", "status_msg", "status_utc", "target_id", left("args"::text, {TASK_ARGS_SNIPPET_LEN}) AS "args_snippet"'''
+
+# Extra task columns of `TaskDetailedInfo`
+_SQL_TASK_DETAIL_COLS = '''"status_host", "status_data", "args", "crt_app", "crt_cmp", "crt_host", "crt_utc", "crt_actor", "crt_origin"'''
+
+# Selects task records as `TaskInfo` fields; the caller appends WHERE/ORDER/LIMIT clauses.
+SQL_TASK_LIST = f'SELECT {_SQL_TASK_COLS} FROM tbl_task'
+
+# Columns which `SQL_TASK_LIST` filter/order expressions are allowed to reference (DB column names, e.g. `cmp` not `component`)
+TASK_LIST_ALLOWED_FIELDS = ["gdid", "ctag", "app", "cmp", "nice", "status", "g_antecedent", "principal_id", "target_id",
+                            "crt_app", "crt_cmp"]
+
+# Default `ORDER BY` clause of task list used when `Filter.order` is absent
+TASK_LIST_DEFAULT_ORDER = '"gdid"'
+
+# Fetches one task by handle `g_task` as `TaskInfo` / `TaskDetailedInfo` fields
+SQL_TASK_INFO = f'SELECT {_SQL_TASK_COLS} FROM tbl_task WHERE "gdid" = $gdid'
+SQL_TASK_INFO_DETAILED = f'SELECT {_SQL_TASK_COLS}, {_SQL_TASK_DETAIL_COLS} FROM tbl_task WHERE "gdid" = $gdid'
+
+# Checks task existence by handle
+SQL_TASK_EXISTS = 'SELECT 1 FROM tbl_task WHERE "gdid" = $gdid'
+
+# Slice columns as `TaskSliceInfo` fields, `s` = tbl_taskslice, `t` = tbl_task (for ctag)
+_SQL_SLICE_COLS = '''s."gdid", s."g_task", t."ctag", s."seq", s."title", s."start_host", s."start_utc",
+s."status", s."status_host", s."status_msg", s."status_utc", s."run_count"'''
+
+# Extra slice columns of `TaskSliceDetailedInfo`
+_SQL_SLICE_DETAIL_COLS = 's."args", s."result"'
+
+# Lists all slices of a task by task handle in `seq` order
+SQL_TASK_SLICE_LIST = f'''SELECT {_SQL_SLICE_COLS}
+FROM tbl_taskslice s JOIN tbl_task t ON t."gdid" = s."g_task"
+WHERE t."gdid" = $g_task
+ORDER BY s."seq"'''
+
+# Fetches one slice by slice handle [g_task, g_slice]
+_SQL_TASK_SLICE_INFO_WHERE = '''FROM tbl_taskslice s JOIN tbl_task t ON t."gdid" = s."g_task"
+WHERE s."gdid" = $g_slice AND s."g_task" = $g_task'''
+SQL_TASK_SLICE_INFO = f'SELECT {_SQL_SLICE_COLS} {_SQL_TASK_SLICE_INFO_WHERE}'
+SQL_TASK_SLICE_INFO_DETAILED = f'SELECT {_SQL_SLICE_COLS}, {_SQL_SLICE_DETAIL_COLS} {_SQL_TASK_SLICE_INFO_WHERE}'
+
+# Inserts a new task in CREATED status (memory.tasks.prd.md §5.4)
+SQL_TASK_INSERT = f'''INSERT INTO tbl_task
+("gdid", "ctag", "title", "app", "cmp", "nice", "sd_utc", "ed_utc", "mode", "retry_limit", "slice_timeout_sec",
+ "g_antecedent", "antecedent_success", "principal_id", "status", "status_host", "status_msg", "status_utc", "status_data",
+ "target_id", "args", "crt_app", "crt_cmp", "crt_host", "crt_utc", "crt_actor", "crt_origin")
+VALUES
+($gdid, $ctag, $title, $app, $cmp, $nice, $sd_utc, $ed_utc, $mode, $retry_limit, $slice_timeout_sec,
+ $g_antecedent, $antecedent_success, $principal_id, {sz.TASK_STATUS_CREATED}, $host, $status_msg, $now, NULL,
+ $target_id, $args, $crt_app, $crt_cmp, $host, $now, $crt_actor, $crt_origin)'''
+
+# Inserts a new slice in CREATED status: never run, `start_utc` NULL (memory.tasks.prd.md §5.4)
+SQL_TASK_SLICE_INSERT = f'''INSERT INTO tbl_taskslice
+("gdid", "g_task", "seq", "title", "start_host", "start_utc", "status", "status_host", "status_msg", "status_utc", "args", "result", "run_count")
+VALUES
+($gdid, $g_task, $seq, $title, '', NULL, {sz.SLICE_STATUS_CREATED}, $host, NULL, $now, $args, NULL, 0)'''
+
+# Acquires one pending slice for [app, cmp] (memory.tasks.prd.md §7.1): only tasks in 100/120 not past `ed_utc`;
+# slices in 0, or in 120 after back-off `min(cap, base * 2^(run_count-1))` with a deterministic per-slice jitter of ±20%
+# (spreads retries of slices that failed together). The exponent is clamped to avoid float overflow.
+# Row-locks ONLY the slice row with SKIP LOCKED: the task row is read, never locked. `s.status IN (0, 120)` is re-checked
+# by the UPDATE to guard against a concurrent acquire which committed between the snapshot and the lock.
+# cand = Candidates CTE
+SQL_TASK_SLICE_ACQUIRE = f'''
+WITH cand AS (
+  SELECT
+    s."gdid"
+  FROM
+    tbl_taskslice s JOIN tbl_task t ON t."gdid" = s."g_task"
+  WHERE
+    (t."app" = $app) AND (t."cmp" = $cmp) AND
+    (t."status" IN ({sz.TASK_STATUS_RUNNING}, {sz.TASK_STATUS_RETRYING})) AND (t."ed_utc" > $now) AND
+    (s."status" IN ({sz.SLICE_STATUS_CREATED}, {sz.SLICE_STATUS_RETRYING})) AND
+    (
+      s."status" = {sz.SLICE_STATUS_CREATED} OR
+      s."status_utc"
+        + least($bo_cap, $bo_base * power(2, least(greatest(s."run_count", 1) - 1, 30)))
+        * (0.8 + 0.4 * (abs(s."gdid") % 1000) / 1000.0)
+        * interval '1 second' <= $now
+    )
+  ORDER BY
+    t."nice", t."sd_utc", s."seq"
+  LIMIT 1
+  FOR UPDATE OF s SKIP LOCKED
+)
+UPDATE tbl_taskslice s SET
+  "status"      = {sz.SLICE_STATUS_RUNNING},
+  "run_count"   = s."run_count" + 1,
+  "start_utc"   = $now,
+  "start_host"  = $host,
+  "status_utc"  = $now,
+  "status_host" = $host,
+  "status_msg"  = NULL
+FROM
+  cand c, tbl_task t
+WHERE
+  (s."gdid" = c."gdid") AND
+  (t."gdid" = s."g_task") AND
+  (s."status" IN ({sz.SLICE_STATUS_CREATED}, {sz.SLICE_STATUS_RETRYING}))
+RETURNING {_SQL_SLICE_COLS}, {_SQL_SLICE_DETAIL_COLS}
+'''
+
+# Release guard of memory.tasks.prd.md §7.3: only the current attempt (status 100 AND same run_count) may be released
+_SQL_SLICE_RELEASE_GUARD = f'''(s."gdid" = $g_slice) AND (s."g_task" = $g_task) AND
+  (s."status" = {sz.SLICE_STATUS_RUNNING}) AND (s."run_count" = $run_count)'''
+
+# Releases the slice as failed with atomic 120/500 classification (memory.tasks.prd.md §5.1)
+SQL_TASK_SLICE_RELEASE_FAILED = f'''
+UPDATE tbl_taskslice s SET
+  "status"      = CASE WHEN s."run_count" <= t."retry_limit" THEN {sz.SLICE_STATUS_RETRYING} ELSE {sz.SLICE_STATUS_FAILED} END,
+  "status_utc"  = $now,
+  "status_host" = $host,
+  "status_msg"  = $msg,
+  "result"      = $result
+FROM
+  tbl_task t
+WHERE
+  (t."gdid" = s."g_task") AND {_SQL_SLICE_RELEASE_GUARD}
+RETURNING s."status"
+'''
+
+# Releases the slice as succeeded (final)
+SQL_TASK_SLICE_RELEASE_SUCCESS = f'''
+UPDATE tbl_taskslice s SET
+  "status"      = {sz.SLICE_STATUS_SUCCEEDED},
+  "status_utc"  = $now,
+  "status_host" = $host,
+  "status_msg"  = $msg,
+  "result"      = $result
+WHERE
+  {_SQL_SLICE_RELEASE_GUARD}
+RETURNING s."status"
+'''
+
+# Task-level terminal call (memory.tasks.prd.md §7.5): changes only a non-terminal task, never overwrites a terminal one
+def _sql_task_terminate(status: int) -> str:
+    return f'''
+UPDATE tbl_task SET
+  "status"      = {status},
+  "status_utc"  = $now,
+  "status_host" = $host,
+  "status_msg"  = $msg,
+  "status_data" = $data
+WHERE
+  ("gdid" = $gdid) AND
+  ("status" IN ({sz.TASK_STATUS_CREATED}, {sz.TASK_STATUS_RUNNING}, {sz.TASK_STATUS_RETRYING}))
+RETURNING "gdid"
+'''
+
+SQL_TASK_SET_BAD_REQUEST = _sql_task_terminate(sz.TASK_STATUS_BAD_REQUEST)
+SQL_TASK_KILL = _sql_task_terminate(sz.TASK_STATUS_KILLED)
+
+
+def _row_to(cls, row):
+    """Builds a task/slice info dataclass from a DB record converting the `ctag` uuid into str"""
+    data = dict(row)
+    data["ctag"] = str(data["ctag"])
+    return cls(**data)
+
+
+@contextmanager
+def _db_guard(frm: str):
+    """
+    Wraps raw asyncpg errors of task calls into `AzosError`: bad data -> 400, e.g. constraint/check violations such as
+    args over 256 KB (23xxx), data exceptions (22xxx), client-side argument encoding errors (e.g. int out of smallint range);
+    any other DB error -> 500. Not used by the TID which classifies raw errors via `_is_permanent_error`
+    """
+    try:
+        yield
+    except (asyncpg.exceptions.PostgresError, asyncpg.exceptions.InterfaceError) as cause:
+        bad = isinstance(cause, (asyncpg.exceptions.DataError,
+                                 asyncpg.exceptions.IntegrityConstraintViolationError,
+                                 ValueError))  # client-side argument encoding error is an InterfaceError + ValueError
+        raise AzosError(
+            message=f"{'Bad task data' if bad else 'Task DB error'}: {cause.__class__.__name__}: {cause}",
+            topic="sgamemory",
+            frm=frm,
+            src=400 if bad else 500,
+        ) from cause
+
+#endregion
+
+
+#region *** TASK INVARIANT (TID) ***
+
+# Phase 1: reaps abandoned slices (worker died while holding the slice) using the same atomic 120/500 classification
+# as `task_slice_release_failed`. Row-locks ONLY slice rows with SKIP LOCKED. The guard `status = 100` protects from late releases.
+# cand = Candidates CTE
+SQL_TID_REAP_SLICES = f'''
+WITH cand AS (
+  SELECT
+    s."gdid"
+  FROM
+    tbl_taskslice s JOIN tbl_task t ON t."gdid" = s."g_task"
+  WHERE
+    s."status" = {sz.SLICE_STATUS_RUNNING} AND s."start_utc" < $now - t."slice_timeout_sec" * interval '1 second'
+  ORDER BY
+    s."gdid"
+  LIMIT $batch
+  FOR UPDATE OF s SKIP LOCKED
+)
+UPDATE tbl_taskslice s SET
+  "status"      = CASE WHEN s."run_count" <= t."retry_limit" THEN {sz.SLICE_STATUS_RETRYING} ELSE {sz.SLICE_STATUS_FAILED} END,
+  "status_utc"  = $now,
+  "status_host" = $host,
+  "status_msg"  = 'abandoned',
+  "result"      = '{{"error": "abandoned: slice timeout"}}'::jsonb
+FROM
+  cand c, tbl_task t
+WHERE
+  (s."gdid" = c."gdid") AND
+  (t."gdid" = s."g_task") AND
+  (s."status" = {sz.SLICE_STATUS_RUNNING})
+'''
+
+# Phase 2: a page of non-terminal tasks (keyset by gdid - no starvation) with slice aggregates (lock-free read of slices)
+# and antecedent status (NULL when there is no antecedent or it does not exist - told apart by g_antecedent).
+# Row-locks ONLY task rows with SKIP LOCKED. No DB clock: `now` is evaluated in Python from `Ambient.utc_now()`.
+# NO KEY UPDATE (not UPDATE): the stamp changes no key, and it does not conflict with FK `KEY SHARE` locks
+# taken on the task row by slice inserts/deletes (memory.tasks.prd.md §6.3 deadlock-freedom argument).
+SQL_TID_TASK_PAGE = '''
+SELECT
+  t."gdid", t."ctag", t."status", t."mode", t."sd_utc", t."ed_utc",
+  t."g_antecedent", t."antecedent_success", an."status" AS "ant_status",
+  ag."n", ag."s", ag."f", ag."r", ag."x", ag."c", ag."rc"
+FROM
+  tbl_task t
+    LEFT JOIN
+      tbl_task an ON an."gdid" = t."g_antecedent"
+CROSS JOIN LATERAL (
+  SELECT count(*) AS "n",
+         count(*) FILTER (WHERE "status" = 200) AS "s",
+         count(*) FILTER (WHERE "status" = 500) AS "f",
+         count(*) FILTER (WHERE "status" = 120) AS "r",
+         count(*) FILTER (WHERE "status" = 100) AS "x",
+         count(*) FILTER (WHERE "status" = 0)   AS "c",
+         coalesce(max("run_count"), 0)          AS "rc"
+  FROM tbl_taskslice WHERE "g_task" = t."gdid"
+) ag
+WHERE
+  (t."gdid" > $cursor) AND (t."status" IN (0, 100, 120))
+ORDER BY
+  t."gdid"
+LIMIT $batch
+FOR NO KEY UPDATE OF t SKIP LOCKED
+'''
+
+# Stamps the task status. The `status = $observed` guard never overwrites concurrent kill/bad-request/other writers.
+SQL_TID_STAMP_TASK = '''
+UPDATE tbl_task
+SET
+ "status" = $status, "status_utc" = $now, "status_host" = $host, "status_msg" = $msg
+WHERE
+ ("gdid" = $gdid) AND ("status" = $observed)
+'''
+
+
+@dataclass(frozen=True, slots=True)
+class TaskStamp:
+    """Result of task invariant evaluation: a target status, short message and the id of the PRD rule that fired"""
+    status: int
+    msg: str
+    rule: str
+
+
+def evaluate_task(*, status: int, mode: int, now: datetime, sd_utc: datetime, ed_utc: datetime,
+                  has_antecedent: bool, ant_status: int | None, antecedent_success: bool,
+                  n: int, s: int, f: int, r: int, x: int, rc: int, grace: timedelta) -> TaskStamp | None:
+    """
+    Pure, total function of (task, slice aggregates, antecedent, now) -> new task status or None for "no change".
+    Implements rules R-NEW-* and R-RUN-* of memory.tasks.prd.md §4. Applies first matching rule; never returns the
+    current status (no-op suppression R-G3) and never touches terminal tasks (R-G1).
+    """
+    if status == sz.TASK_STATUS_CREATED:
+        if n == 0: return TaskStamp(sz.TASK_STATUS_BAD_REQUEST, "no slices", "R-NEW-1")
+        if now >= ed_utc: return TaskStamp(sz.TASK_STATUS_STALE, "expired before start", "R-NEW-2")
+        if has_antecedent:
+            if ant_status is None: return TaskStamp(sz.TASK_STATUS_STALE, "antecedent missing", "R-NEW-3")
+            if ant_status in (sz.TASK_STATUS_CREATED, sz.TASK_STATUS_RUNNING, sz.TASK_STATUS_RETRYING): return None  # R-NEW-5 wait
+            if antecedent_success and ant_status != sz.TASK_STATUS_SUCCEEDED:
+                return TaskStamp(sz.TASK_STATUS_STALE, "antecedent outcome", "R-NEW-4")
+        if now < sd_utc: return None  # R-NEW-6
+        return TaskStamp(sz.TASK_STATUS_RUNNING, "started", "R-NEW-7")
+
+    if status in (sz.TASK_STATUS_RUNNING, sz.TASK_STATUS_RETRYING):
+        if n == 0: return TaskStamp(sz.TASK_STATUS_BAD_REQUEST, "no slices", "R-RUN-1")
+        if s == n: return TaskStamp(sz.TASK_STATUS_SUCCEEDED, "all slices ok", "R-RUN-2")
+        if mode == sz.TASK_MODE_AUTOFAIL and f > 0: return TaskStamp(sz.TASK_STATUS_FAILED, "slice failed", "R-RUN-3")
+        if now >= ed_utc + grace and x == 0 and f == 0: return TaskStamp(sz.TASK_STATUS_STALE, "expired while running", "R-RUN-4")
+        if status == sz.TASK_STATUS_RUNNING and (r > 0 or f > 0 or rc > 1):
+            return TaskStamp(sz.TASK_STATUS_RETRYING, "retries/failures", "R-RUN-5")
+
+    return None  # R-RUN-6 / terminal
+
+#endregion
+
+
 class PgSGAMemory(SGAMemory):
     """
     Provides SGA memory implementation based on PG SQL backing store which keeps memory structures
@@ -102,6 +415,15 @@ class PgSGAMemory(SGAMemory):
         self._gdid: GDIDGenerator | None = None
         self._mutex_list_xlat = PgASTXlat(MUTEX_LIST_ALLOWED_FIELDS)
         self._slot_list_xlat = PgASTXlat(SLOT_LIST_ALLOWED_FIELDS)
+        self._task_list_xlat = PgASTXlat(TASK_LIST_ALLOWED_FIELDS)
+        # Slice retry back-off (memory.tasks.prd.md §5.2, §8)
+        self._slice_backoff_base_sec = max(0.0, config.as_float('slice_backoff_base_sec') or 5.0)
+        self._slice_backoff_cap_sec  = max(self._slice_backoff_base_sec, config.as_float('slice_backoff_cap_sec') or 300.0)
+        # TID config (memory.tasks.prd.md §8)
+        self._tid_batch_size       = min(1000, max(1, config.as_int('tid_batch_size') or 200))
+        self._tid_grace            = timedelta(seconds=max(0.0, config.as_float('tid_expiry_grace_sec') or 60.0))
+        self._tid_statement_ms     = max(100, config.as_int('tid_statement_timeout_ms') or 10000)
+        self._tid_cursor           = 0  # keyset cursor, instance-local state only
 
     @override
     async def __aenter__(self) -> IAsyncDaemonControl:
@@ -115,6 +437,14 @@ class PgSGAMemory(SGAMemory):
         await super().__aexit__(exc_type, exc_val, exc_tb)
         self._pgc = None
         self._gdid = None
+
+    @override
+    def _is_permanent_error(self, err: Exception) -> bool:
+        # 42xxx: malformed SQL, undefined table/column, insufficient privilege; 28xxx: bad credentials
+        return super()._is_permanent_error(err) or isinstance(err, (
+            asyncpg.exceptions.SyntaxOrAccessError,
+            asyncpg.exceptions.InvalidAuthorizationSpecificationError,
+        ))
 
     #region *** MUTEX ***
     @override
@@ -359,21 +689,342 @@ class PgSGAMemory(SGAMemory):
     #region *** TASKS ***
     @override
     async def ensure_task_invariants(self):
-        if not self.is_daemon_active: return
-        #todo Implement Invariants logic here
-        ...
+        """
+        TID: phase 1 reaps one batch of abandoned slices, phase 2 stamps one keyset page of task statuses from slice state.
+        Exactly one batch of each per call (no looping): the daemon loop is the loop and the keyset cursor carries over
+        between calls, so a full sweep takes ~ceil(live tasks / batch size) daemon cycles; latency is acceptable by design.
+        Uses only row locks with SKIP LOCKED (no mutexes) so any number of instances can run concurrently.
+        Errors leak to `_run_step`: an aborted cycle is safe as the TID keeps no state beyond the cursor and
+        every batch is its own transaction. See memory.tasks.prd.md §6.
+        """
+        if not self.is_daemon_active or self._pgc is None: return
 
-    # List of task operations:
-    # ------------------------
-    # task_list(filter: str) -> list[TaskInfo]
-    # task_get(handle: TaskHandle) -> TaskInfo | None
-    # task_get_details(handle: TaskHandle) -> TaskDetails | None
-    # task_create(slices[]) -> TaskHandle
-    # task_slice_acquire() -> TaskSliceHandle
-    # task_slice_release_failed(handle: TaskSliceHandle, error: Exception)
-    # task_slice_release_success(handle: TaskSliceHandle, result: dict | None)
-    # task_set_bad_request(handle: TaskHandle, message: str, data: dict | None) -> bool
-    # task_kill(handle: TaskHandle, message: str, data: dict | None) -> bool
+        started = perf_counter()
+        stamped: dict[int, int] = {}
+        reaped = await self._tid_reap_slices()
+        examined = await self._tid_stamp_batch(stamped) if self.is_daemon_active else 0
+
+        elapsed_ms = (perf_counter() - started) * 1000
+        if examined or reaped or stamped:
+            self._log.info(f"TID cycle: examined={examined} stamped={stamped} reaped={reaped} in {elapsed_ms:.2f} ms")
+
+    async def _tid_reap_slices(self) -> int:
+        """Phase 1: fails/retries one bounded batch of abandoned in-flight slices; returns the count reaped"""
+        assert self._pgc is not None
+        host = self.chassis.host[:sz.ENTITY_ID_MAX_LEN]
+        now = Ambient.utc_now()
+        async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
+            async with conn.transaction():
+                await conn.execute(f"SET LOCAL statement_timeout = {int(self._tid_statement_ms)}")
+                rows = await conn.fetch(*bind(SQL_TID_REAP_SLICES + ' RETURNING s."gdid", s."g_task", s."status"',
+                                              now=now, host=host, batch=self._tid_batch_size))
+        for row in rows:
+            self._log.info(f"TID reaped abandoned slice {row['gdid']} of task {row['g_task']} -> {row['status']}")
+        return len(rows)
+
+    async def _tid_stamp_batch(self, stamped: dict[int, int]) -> int:
+        """
+        Phase 2: evaluates and stamps one page of tasks in one short transaction.
+        Returns the page size (a size below the batch size means the end of the key space, so the cursor wraps).
+        """
+        assert self._pgc is not None
+        host = self.chassis.host[:sz.ENTITY_ID_MAX_LEN]
+        now = Ambient.utc_now()  # one `now` per batch: used both to evaluate and to stamp
+        async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
+            async with conn.transaction():
+                await conn.execute(f"SET LOCAL statement_timeout = {int(self._tid_statement_ms)}")
+                rows = await conn.fetch(*bind(SQL_TID_TASK_PAGE, cursor=self._tid_cursor, batch=self._tid_batch_size))
+                for row in rows:
+                    verdict = evaluate_task(
+                        status=row["status"], mode=row["mode"], now=now,
+                        sd_utc=row["sd_utc"], ed_utc=row["ed_utc"],
+                        has_antecedent=row["g_antecedent"] is not None, ant_status=row["ant_status"],
+                        antecedent_success=row["antecedent_success"],
+                        n=row["n"], s=row["s"], f=row["f"], r=row["r"], x=row["x"], rc=row["rc"],
+                        grace=self._tid_grace)
+                    if verdict is None: continue
+
+                    res = await conn.execute(*bind(
+                        SQL_TID_STAMP_TASK, gdid=row["gdid"], observed=row["status"], status=verdict.status,
+                        now=now, host=host, msg=verdict.msg[:sz.TASK_STATUS_MSG_MAX_LEN]))
+                    if res != "UPDATE 1": continue  # lost the race to kill/bad-request: whoever commits first wins
+
+                    stamped[verdict.status] = stamped.get(verdict.status, 0) + 1
+                    self._log.info(
+                        f"TID task {row['gdid']} ctag={row['ctag']} {row['status']}->{verdict.status} "
+                        f"[{verdict.rule}] `{verdict.msg}` N={row['n']} S={row['s']} F={row['f']} "
+                        f"R={row['r']} X={row['x']} C={row['c']}")
+
+        if len(rows) < self._tid_batch_size:
+            self._tid_cursor = 0
+        else:
+            self._tid_cursor = rows[-1]["gdid"]
+        return len(rows)
+
+    @override
+    async def task_list(self, filter: Filter) -> list[TaskInfo]:
+        """
+        Returns a page of tasks optionally filtered by `filter.where` (AST expression limited to DB columns
+        `gdid`, `ctag`, `app`, `cmp`, `nice`, `status`, `g_antecedent`, `principal_id`, `target_id`, `crt_app`, `crt_cmp`).
+        Results are ordered by `filter.order` (`field1 asc, field2 desc`) or by `gdid` if not specified.
+        Raises `AzosError` with 422 status if `filter.order` references fields not in the allowed list.
+        Task args are not returned, only `args_snippet`. Returns an empty list if the system can not read tasks now.
+        """
+        if not self.is_daemon_active or self._pgc is None:
+            return []
+
+        where_sql, params = "", []
+        if filter.where:
+            where_clause, params = self._task_list_xlat.from_string(filter.where)
+            where_sql = f" WHERE {where_clause}"
+
+        order_sql = self._task_list_xlat.from_order_string(filter.order) or TASK_LIST_DEFAULT_ORDER
+
+        sql = (f"{SQL_TASK_LIST}{where_sql} ORDER BY {order_sql}"
+               f" LIMIT ${len(params) + 1} OFFSET ${len(params) + 2}")
+
+        with _db_guard("task_list"):
+            async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
+                rows = await conn.fetch(sql, *params, filter.paging_limit, filter.paging_offset)
+
+        return [_row_to(TaskInfo, row) for row in rows]
+
+    @override
+    async def task_info(self, handle: TaskHandle, details: bool = False) -> TaskInfo | TaskDetailedInfo | None:
+        """
+        Returns task information by handle `g_task`, or None if not found.
+        With `details` returns `TaskDetailedInfo` including args, status data and creator info.
+        """
+        if not self.is_daemon_active or self._pgc is None:
+            return None
+
+        sql = SQL_TASK_INFO_DETAILED if details else SQL_TASK_INFO
+        with _db_guard("task_info"):
+            async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
+                row = await conn.fetchrow(*bind(sql, gdid=handle.g_task))
+
+        if row is None:
+            return None
+
+        return _row_to(TaskDetailedInfo if details else TaskInfo, row)
+
+    @override
+    async def task_slice_list(self, handle: TaskHandle) -> list[TaskSliceInfo] | None:
+        """
+        Returns all slices of the task in `seq` order, or None if the task is not found (or the system can not read tasks now)
+        """
+        if not self.is_daemon_active or self._pgc is None:
+            return None
+
+        with _db_guard("task_slice_list"):
+            async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
+                rows = await conn.fetch(*bind(SQL_TASK_SLICE_LIST, g_task=handle.g_task))
+                # A task always has slices (§5.4), so an empty result normally means "no such task", but check to be exact
+                if not rows:
+                    exists = await conn.fetchval(*bind(SQL_TASK_EXISTS, gdid=handle.g_task))
+                    return [] if exists else None
+
+        return [_row_to(TaskSliceInfo, row) for row in rows]
+
+    @override
+    async def task_slice_info(self, handle: TaskSliceHandle, details: bool = False) -> TaskSliceInfo | TaskSliceDetailedInfo | None:
+        """
+        Returns task slice information by handle (`g_slice` of task `g_task`), or None if not found.
+        With `details` returns `TaskSliceDetailedInfo` including slice args and result.
+        """
+        if not self.is_daemon_active or self._pgc is None:
+            return None
+
+        sql = SQL_TASK_SLICE_INFO_DETAILED if details else SQL_TASK_SLICE_INFO
+        with _db_guard("task_slice_info"):
+            async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
+                row = await conn.fetchrow(*bind(sql, g_slice=handle.g_slice, g_task=handle.g_task))
+
+        if row is None:
+            return None
+
+        return _row_to(TaskSliceDetailedInfo if details else TaskSliceInfo, row)
+
+    @override
+    async def task_create(self, args: TaskCreateArgs) -> TaskHandle | None:
+        """
+        Inserts the task in CREATED status (0) and all its slices (status 0, `seq` = 0..N-1) in one transaction
+        (memory.tasks.prd.md §5.4). The TID moves the task into RUNNING once its start date/antecedent allow.
+        Returns None if the system can not create tasks now, e.g. shutting down.
+        """
+        if not self.is_daemon_active or self._pgc is None or self._gdid is None:
+            return None
+
+        now = Ambient.utc_now()
+        host = self.chassis.host[:sz.HOST_MAX_LEN]
+        g_task = self._gdid.generate("sga::tbl_task")
+        ctag = str(uuid4())
+
+        task_stmt = bind(
+            SQL_TASK_INSERT,
+            gdid=g_task,
+            ctag=ctag,
+            title=args.title,
+            app=args.app,
+            cmp=args.component,
+            nice=args.nice,
+            sd_utc=args.start_utc,
+            ed_utc=args.end_utc,
+            mode=args.mode,
+            retry_limit=args.retry_limit,
+            slice_timeout_sec=args.slice_timeout_sec,
+            g_antecedent=args.g_antecedent,
+            antecedent_success=args.antecedent_success,
+            principal_id=args.principal_id,
+            host=host,
+            status_msg=args.status_msg,
+            now=now,
+            target_id=args.target_id or "",
+            args=args.args,
+            crt_app=self.chassis.app[:sz.APP_NAME_MAX_LEN],
+            crt_cmp=args.create_component,
+            crt_actor=Ambient.get_user().name[:sz.ENTITY_ID_MAX_LEN],
+            crt_origin=self.chassis.origin,
+        )
+
+        slice_stmts = [
+            bind(
+                SQL_TASK_SLICE_INSERT,
+                gdid=self._gdid.generate("sga::tbl_taskslice"),
+                g_task=g_task,
+                seq=seq,
+                title=slc.title,
+                host=host,
+                now=now,
+                args=slc.args,
+            )
+            for seq, slc in enumerate(args.slices)
+        ]
+
+        with _db_guard("task_create"):
+            async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
+                async with conn.transaction():
+                    await conn.execute(*task_stmt)
+                    # all slice statements share the same compiled SQL text, only args differ
+                    await conn.executemany(slice_stmts[0][0], [stmt[1:] for stmt in slice_stmts])
+
+        self._log.info(f"Created task {g_task} ctag={ctag} `{args.title}` for {args.app}:{args.component} "
+                       f"with {len(slice_stmts)} slice(s)")
+        return TaskHandle(g_task=g_task, ctag=ctag)
+
+    @override
+    async def task_slice_acquire(self, app: str, component: str) -> TaskAcquiredSlice | None:
+        """
+        Acquires one pending slice for app:component per memory.tasks.prd.md §7.1 (non-blocking, `FOR UPDATE SKIP LOCKED`),
+        setting it into status 100 and incrementing its `run_count`. Returns None if there is nothing to do
+        or the system can not acquire now. The slice and its task details are read in the same transaction,
+        so a failure rolls the acquire back instead of leaving an orphaned in-flight slice
+        """
+        if not self.is_daemon_active or self._pgc is None:
+            return None
+
+        now = Ambient.utc_now()
+        host = self.chassis.host[:sz.HOST_MAX_LEN]
+        with _db_guard("task_slice_acquire"):
+            async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
+                async with conn.transaction():
+                    srow = await conn.fetchrow(*bind(
+                        SQL_TASK_SLICE_ACQUIRE, app=app, cmp=component, now=now, host=host,
+                        bo_base=self._slice_backoff_base_sec, bo_cap=self._slice_backoff_cap_sec))
+                    if srow is None:
+                        return None
+
+                    trow = await conn.fetchrow(*bind(SQL_TASK_INFO_DETAILED, gdid=srow["g_task"]))
+                    if trow is None:  # can not happen: FK protects the task row, but never hand out a slice without its task
+                        raise AzosError(
+                            message=f"Task {srow['g_task']} of acquired slice {srow['gdid']} not found",
+                            topic="sgamemory",
+                            frm=f"task_slice_acquire(app=`{app}`, component=`{component}`)",
+                            src=500,
+                        )
+
+        return TaskAcquiredSlice(task=_row_to(TaskDetailedInfo, trow), slice=_row_to(TaskSliceDetailedInfo, srow))
+
+    @override
+    async def task_slice_release_failed(self, acquired: TaskAcquiredSlice, message: str, error: Exception) -> None:
+        """
+        Releases the acquired slice as failed: RETRYING (120) if retries remain, otherwise FAILED (500), decided atomically
+        (memory.tasks.prd.md §5.1). The error is stored in the slice `result`.
+        A release of an attempt which is no longer current is logged and dropped (§7.3).
+        Unlike other calls this one does not require an active daemon (only a live connector), so that slices
+        finishing during shutdown are not left to the abandoned slice reaper
+        """
+        if self._pgc is None:
+            return
+
+        result = {"error": f"{error.__class__.__name__}: {error}" if error is not None else None}
+        await self._task_slice_release(SQL_TASK_SLICE_RELEASE_FAILED, acquired, message, result)
+
+    @override
+    async def task_slice_release_success(self, acquired: TaskAcquiredSlice, message: str, result: dict | None) -> None:
+        """
+        Releases the acquired slice as SUCCEEDED (200, final) storing optional `result`.
+        A release of an attempt which is no longer current is logged and dropped (memory.tasks.prd.md §7.3).
+        Unlike other calls this one does not require an active daemon (only a live connector), so that slices
+        finishing during shutdown are not left to the abandoned slice reaper
+        """
+        if self._pgc is None:
+            return
+
+        await self._task_slice_release(SQL_TASK_SLICE_RELEASE_SUCCESS, acquired, message, result)
+
+    async def _task_slice_release(self, sql: str, acquired: TaskAcquiredSlice, message: str, result: dict | None) -> None:
+        """Executes a guarded slice release statement, logging the outcome"""
+        assert self._pgc is not None
+        slc = acquired.slice
+        with _db_guard("_task_slice_release"):
+            async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
+                status = await conn.fetchval(*bind(
+                    sql, g_slice=slc.gdid, g_task=slc.g_task, run_count=slc.run_count,
+                    now=Ambient.utc_now(), host=self.chassis.host[:sz.HOST_MAX_LEN],
+                    msg=message[:sz.TASK_STATUS_MSG_MAX_LEN] if message else None, result=result))
+
+        if status is None:
+            self._log.warning(f"Dropped stale release of slice {slc.gdid} run #{slc.run_count} of task {slc.g_task} "
+                              f"ctag={slc.ctag}: the attempt is no longer current")
+        else:
+            self._log.info(f"Released slice {slc.gdid} run #{slc.run_count} of task {slc.g_task} ctag={slc.ctag} -> {status}")
+
+    @override
+    async def task_set_bad_request(self, handle: TaskHandle, message: str, data: dict | None = None) -> bool:
+        """
+        Terminates the non-terminal task as BAD REQUEST (400) storing `data` (error details) in `status_data`
+        (memory.tasks.prd.md §7.5). Returns True if changed, False if not found, already terminal, or the system can not write now
+        """
+        return await self._task_terminate(SQL_TASK_SET_BAD_REQUEST, "bad request", handle, message, data)
+
+    @override
+    async def task_kill(self, handle: TaskHandle, message: str, data: dict | None = None) -> bool:
+        """
+        Terminates the non-terminal task by KILL signal (550) storing optional `data` in `status_data`
+        (memory.tasks.prd.md §7.5). Returns True if changed, False if not found, already terminal, or the system can not write now
+        """
+        return await self._task_terminate(SQL_TASK_KILL, "kill", handle, message, data)
+
+    async def _task_terminate(self, sql: str, what: str, handle: TaskHandle, message: str, data: dict | None) -> bool:
+        """Executes a guarded task-level terminal statement; slices are not touched"""
+        if not self.is_daemon_active or self._pgc is None:
+            return False
+
+        with _db_guard("_task_terminate"):
+            async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
+                was = await conn.fetchval(*bind(
+                    sql, gdid=handle.g_task,
+                    now=Ambient.utc_now(), host=self.chassis.host[:sz.HOST_MAX_LEN],
+                    msg=message[:sz.TASK_STATUS_MSG_MAX_LEN] if message else None, data=data))
+
+        if was is None:
+            return False
+
+        self._log.info(f"Task {handle.g_task} ctag={handle.ctag} terminated by {what}: `{message}`")
+        return True
+
+    # KEEP THIS at the end of the file ###################################################################
 
     #endregion
 
@@ -383,4 +1034,4 @@ class PgSGAMemory(SGAMemory):
     # 3. Analyze state machine yet again, e.g. what happens if task is killed while slice is being processed, etc.
     # 4. Do we need slice invariants (e.g. when max retry count is reached?)
     # 5. Revise Task and task slice indexing - remove duplicate indexes
-    # 6. Implement methods above including invariants ensurance
+    # 6. Implement methods above including invariants insurance
