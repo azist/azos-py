@@ -40,7 +40,7 @@ storage-agnostic so we could implement task memory in a polyglot style in future
 - Purging/retention of terminal tasks and slices.
 - Admin UX for kill / manual stop / slice reset (only their *interaction* with the TID is specified).
 - Returning a task result (a task has none by design).
-- New columns, indexes or DDL changes. `memory.pg.sql` states DBAs must not alter it; this PRD works within it.
+- New columns or DDL changes beyond the two partial indexes of §6.2 / §5.3 (`idx_task_active`, `idx_taskslice_queue`). `memory.pg.sql` states DBAs must not alter it.
 
 ---
 
@@ -283,7 +283,7 @@ waiting ones. Therefore:
 
 - Page by primary key: `WHERE gdid > :cursor AND status IN (0,100,120) ORDER BY gdid LIMIT :batch`.
 - Cursor is TID-instance-local memory; wraps to `0` after an empty page. Start of day / restart ⇒ cursor `0`.
-- No new index (PK suffices; DBA constraint).
+- Served by the partial index `idx_task_active (gdid) WHERE status IN (0,100,120)`: walks only live tasks, never the terminal history.
 
 ### 6.3 Locking contract (**no mutex**)
 
@@ -418,7 +418,7 @@ Both are SGA API methods taking a `TaskHandle` (`g_task`); neither is ever issue
 | D3 | TID gates `0 → 100`; acquire requires task `100/120`. | Gives `sd_utc`/antecedent/stale logic one owner. Cost: start latency ≤ one cycle. |
 | D4 | Unusable antecedent ⇒ **600 STALE** (not 500). | The task itself never ran; matches "deleted antecedent ⇒ stale". |
 | D5 | Running task past `ed_utc` ⇒ 600 only if nothing in flight and no permanent failures; else wait / manual. | Keeps manual-mode contract; avoids killing live work. |
-| D6 | Keyset paging by `gdid`, no new index. | Avoids starvation; honors the "no indexes" rule. |
+| D6 | Keyset paging by `gdid` over partial index `idx_task_active`; slice queue via partial `idx_taskslice_queue (status, status_utc)`. | Avoids starvation and full scans of terminal history. |
 | D7 | Zero slices ⇒ **400** by TID. | An empty task would otherwise vacuously "succeed". |
 | D8 | `ed_utc` = "do not start after"; never a deadline for in-flight work (was Q1). | Task not started by `ed_utc` becomes `600`. |
 | D9 | No cascade of task terminal status to slices; unstarted slices stay `0` (was Q3). | They never ran; the history stays truthful. |

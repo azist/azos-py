@@ -229,7 +229,7 @@ create table tbl_task
     -- On purpose no g_antecedent FK constraint, for simplicity and because the antecedent task may be deleted
     -- and we still want to keep this task
     constraint "chk_task_args_maxsize" check (pg_column_size("args") <= 262144), -- 256 KB
-    constraint "chk_task_sdata_maxsize" check (pg_column_size("status_data") <= 262144), -- 256 KB
+    constraint "chk_task_sdata_maxsize" check (pg_column_size("status_data") <= 262144) -- 256 KB
 );
 
 create index "idx_task_status" on "tbl_task" ("status", "app", "cmp");
@@ -245,6 +245,12 @@ create index "idx_task_target_id" on "tbl_task" ("target_id");
 
 -- Index on Antecedent - find all tasks that depend on a given antecedent task - on purpose no FK
 create index "idx_task_antecedent" on "tbl_task" ("g_antecedent");
+
+-- TID phase 2 keyset page (memory.tasks.prd.md §6.2): `WHERE gdid > $cursor AND status IN (0,100,120) ORDER BY gdid LIMIT $batch`.
+-- PARTIAL on non-terminal statuses so the scan walks only live tasks in gdid order and never the (much larger) terminal
+-- history. The keyed column is gdid (not status) on purpose: the predicate pins status and the page needs gdid order
+-- for LIMIT to stop early; a (status, gdid) index would have to sort the 3 status ranges on every page
+create index "idx_task_active" on "tbl_task" ("gdid") where "status" in (0, 100, 120);
 
 
 -- Slices represent aq unit of actual work performed by APP:CMP on behalf of a task. A slice is a unit of execution and
@@ -289,3 +295,12 @@ create table tbl_taskslice
     constraint "chk_taskslice_args_maxsize" check (pg_column_size("args") <= 262144), -- 256 KB
     constraint "chk_taskslice_result_maxsize" check (pg_column_size("result") <= 262144) -- 256 KB
 );
+
+-- Slice work-queue index used by (memory.tasks.prd.md §5.3, §7.1):
+--   TID reaper:  status = 100 AND start_utc < now - task.slice_timeout_sec  (for 100, status_utc = start_utc: acquire sets both)
+--   Acquire:     status = 0 OR (status = 120 AND now >= status_utc + backoff(run_count))
+-- PARTIAL on non-final statuses: final slices (200/500) are the bulk of the table and are never queued again, so the index
+-- holds only the live work queue (plus leftovers of terminal tasks, §7.2) and stays small.
+-- Not INCLUDE-covering on purpose: both queries row-lock the slice (FOR UPDATE SKIP LOCKED) so they visit the heap anyway,
+-- and the per-task aggregate of TID phase 2 is served by "uk_taskslice" ("g_task", "seq")
+create index "idx_taskslice_queue" on "tbl_taskslice" ("status", "status_utc") where "status" in (0, 100, 120);
