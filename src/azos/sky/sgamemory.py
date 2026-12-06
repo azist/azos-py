@@ -314,8 +314,8 @@ class TaskSliceInfo:
     start_host: str
     """Host name that started latest execution"""
 
-    start_utc: datetime
-    """The UTC timestamp when latest exec started"""
+    start_utc: datetime | None
+    """The UTC timestamp when latest exec started, None if the slice has never been started"""
 
     status: int
     """Task slice status"""
@@ -660,7 +660,8 @@ class SGAMemory(AsyncDaemon):
     async def task_create(self, args: TaskCreateArgs) -> TaskHandle | None:
         """
         Creates a new task in SGA. Returns a handle to the task or None if the system is shutting down.
-        The task is created in PENDING state (0) and is not yet eligible for execution until its start date arrives.
+        The task is created in CREATED state (0) and is not eligible for execution until the task invariant daemon moves it
+        into RUNNING (100) once its start date arrives and its antecedent (if any) allows (memory.tasks.prd.md §4.1).
         """
 
     @abstractmethod

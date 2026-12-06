@@ -5,7 +5,7 @@
 | **Status** | Draft v2 — open questions resolved (§12/§13); ready for implementation |
 | **Area** | `azos.sky` — SGA Distributed Memory, Task layer |
 | **Source of truth (schema)** | [memory.pg.sql](./memory.pg.sql) — `tbl_task`, `tbl_taskslice` |
-| **API surface** | [sgamemory.py](./sgamemory.py) — `task_slice_acquire`, `task_slice_release_ok`, `task_slice_release_failed` |
+| **API surface** | [sgamemory.py](./sgamemory.py) — `task_slice_acquire`, `task_slice_release_success`, `task_slice_release_failed` |
 | **Impl target** | [pgsgamemory.py](./pgsgamemory.py) |
 
 ---
@@ -263,7 +263,7 @@ so staleness is derived by joining the owning task: `slice.status = 100 AND now 
 Reaper applies **the same atomic transition as §5.1** (120 or 500) with `status_msg = 'abandoned'`, using `FOR UPDATE SKIP LOCKED` on the slice row.
 `tbl_task.slice_timeout_sec` is set **at task creation** and is the same for all slices of the task (D10); it must be the maximum legitimate
 slice runtime, as slices have no heartbeat/lease. In practice it is a coarse emergency "control rod" (expected 120+ min), so
-inter-host clock skew needs no tolerance margin (D16). A late `release_ok/failed` from a revived worker must be rejected (see §7.3 guard).
+inter-host clock skew needs no tolerance margin (D16). A late `release_success/failed` from a revived worker must be rejected (see §7.3 guard).
 
 ### 5.4 Creation contract
 Task row **and all its slices** are inserted in **one transaction**. Slice initial state: `status = 0`, `run_count = 0`, `start_utc = NULL`,
@@ -351,8 +351,8 @@ Once a task is terminal (incl. 400/550) acquire never picks its slices (7.1). Th
 as historical evidence). Slice reaper (§5.3) **does** still process abandoned in-flight slices of terminal tasks (cheap, keeps data coherent).
 
 ### 7.3 Release guard
-`release_ok/failed` must `UPDATE ... WHERE gdid = :g_slice AND status = 100 AND run_count = :handle.run_count`
-(handle needs the `run_count` it acquired with — **change to `TaskSliceHandle`**, see §10) so that a worker whose slice was reaped & re-acquired
+`release_success/failed` must `UPDATE ... WHERE gdid = :g_slice AND status = 100 AND run_count = :acquired.slice.run_count`
+(the release takes the `TaskAcquiredSlice` returned by acquire, whose `slice.run_count` is the attempt it acquired, see §10) so that a worker whose slice was reaped & re-acquired
 cannot overwrite the newer attempt. 0 rows updated ⇒ log and drop.
 
 ### 7.4 Absorbing slice states
@@ -398,7 +398,7 @@ Both are SGA API methods taking a `TaskHandle` (`g_task`); neither is ever issue
 
 ## 10. Required follow-ups on existing code (found during analysis)
 
-1. ✅ (done in API stubs) `TaskSliceHandle` ([sgamemory.py](./sgamemory.py)) gets `run_count` for the release guard (§7.3); its `timeout` is sourced from `tbl_task.slice_timeout_sec`.
+1. ✅ (done in API) Releases take the `TaskAcquiredSlice` returned by acquire ([sgamemory.py](./sgamemory.py)); the release guard (§7.3) uses its `slice.run_count`, so `TaskSliceHandle` needs no `run_count`. The slice timeout is the task's `slice_timeout_sec` (`acquired.task.slice_timeout_sec`).
 2. ✅ (done in API stubs) New `TaskHandle`, `task_set_bad_request`, `task_kill` (§7.5); acquire/release docstrings updated to the contracts of §5.1, §7.1, §7.3.
 3. ✅ (done in DDL) `tbl_task.slice_timeout_sec` with check constraint; antecedent comment contradiction fixed; slice `120`/`500`/`run_count` semantics documented.
 4. ⏳ Implementation in [pgsgamemory.py](./pgsgamemory.py): acquire gating (§7.1), atomic release classification (§5.1), reaper (§5.3), task batch (§6), the two terminal calls (§7.5).
