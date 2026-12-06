@@ -203,7 +203,7 @@ class TaskCreateArgs:
     retry_limit: int
     """
     How many times the failing slices will be tried to re-run before aborting the slice
-    If 0 then no automatic retries are attempted, if 1 then one retry is attempted, etc.
+    If 0 then no automatic retries are attempted, if 1 then one retry is attempted, etc. Max `TASK_SLICE_MAX_RETRIES`
     """
 
     slice_timeout_sec: int
@@ -255,12 +255,12 @@ class TaskCreateArgs:
           .is_str('title', True, 1, sz.TASK_TITLE_MAX_LEN) \
           .is_str('app', True, 1, sz.APP_NAME_MAX_LEN) \
           .is_str('component', True, 1, sz.APP_COMPONENT_MAX_LEN) \
-          .is_int('nice', True) \
+          .is_int('nice', True, sz.TASK_NICE_MIN, sz.TASK_NICE_MAX) \
           .is_date('start_utc', True) \
           .is_date('end_utc', True) \
           .test('End date must greater than start date', lambda v: v.target.end_utc > v.target.start_utc) \
           .test('Mode must be 0 (autofail) or 100 (manual)', lambda v: v.target.mode in (0, 100)) \
-          .is_int('retry_limit', True, 0) \
+          .is_int('retry_limit', True, 0, sz.TASK_SLICE_MAX_RETRIES) \
           .is_int('slice_timeout_sec', True, 1, sz.TASK_SLICE_TIMEOUT_MAX_SEC) \
           .is_int('g_antecedent', False, 1) \
           .is_bool('antecedent_success', True) \

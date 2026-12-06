@@ -4,6 +4,7 @@ Provides `PgSGAMemory` implementing `SGAMemory` base class using Postgres SQL
 Copyright (C) 2020 - 2026 Azist, MIT License
 """
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from time import perf_counter
@@ -120,12 +121,12 @@ TASK_LIST_ALLOWED_FIELDS = ["gdid", "ctag", "app", "cmp", "nice", "status", "g_a
 # Default `ORDER BY` clause of task list used when `Filter.order` is absent
 TASK_LIST_DEFAULT_ORDER = '"gdid"'
 
-# Fetches one task by handle [gdid, ctag] as `TaskInfo` / `TaskDetailedInfo` fields
-SQL_TASK_INFO = f'SELECT {_SQL_TASK_COLS} FROM tbl_task WHERE "gdid" = $gdid AND "ctag" = $ctag'
-SQL_TASK_INFO_DETAILED = f'SELECT {_SQL_TASK_COLS}, {_SQL_TASK_DETAIL_COLS} FROM tbl_task WHERE "gdid" = $gdid AND "ctag" = $ctag'
+# Fetches one task by handle `g_task` as `TaskInfo` / `TaskDetailedInfo` fields
+SQL_TASK_INFO = f'SELECT {_SQL_TASK_COLS} FROM tbl_task WHERE "gdid" = $gdid'
+SQL_TASK_INFO_DETAILED = f'SELECT {_SQL_TASK_COLS}, {_SQL_TASK_DETAIL_COLS} FROM tbl_task WHERE "gdid" = $gdid'
 
 # Checks task existence by handle
-SQL_TASK_EXISTS = 'SELECT 1 FROM tbl_task WHERE "gdid" = $gdid AND "ctag" = $ctag'
+SQL_TASK_EXISTS = 'SELECT 1 FROM tbl_task WHERE "gdid" = $gdid'
 
 # Slice columns as `TaskSliceInfo` fields, `s` = tbl_taskslice, `t` = tbl_task (for ctag)
 _SQL_SLICE_COLS = '''s."gdid", s."g_task", t."ctag", s."seq", s."title", s."start_host", s."start_utc",
@@ -137,12 +138,12 @@ _SQL_SLICE_DETAIL_COLS = 's."args", s."result"'
 # Lists all slices of a task by task handle in `seq` order
 SQL_TASK_SLICE_LIST = f'''SELECT {_SQL_SLICE_COLS}
 FROM tbl_taskslice s JOIN tbl_task t ON t."gdid" = s."g_task"
-WHERE t."gdid" = $g_task AND t."ctag" = $ctag
+WHERE t."gdid" = $g_task
 ORDER BY s."seq"'''
 
-# Fetches one slice by slice handle [g_task, ctag, g_slice]
+# Fetches one slice by slice handle [g_task, g_slice]
 _SQL_TASK_SLICE_INFO_WHERE = '''FROM tbl_taskslice s JOIN tbl_task t ON t."gdid" = s."g_task"
-WHERE s."gdid" = $g_slice AND s."g_task" = $g_task AND t."ctag" = $ctag'''
+WHERE s."gdid" = $g_slice AND s."g_task" = $g_task'''
 SQL_TASK_SLICE_INFO = f'SELECT {_SQL_SLICE_COLS} {_SQL_TASK_SLICE_INFO_WHERE}'
 SQL_TASK_SLICE_INFO_DETAILED = f'SELECT {_SQL_SLICE_COLS}, {_SQL_SLICE_DETAIL_COLS} {_SQL_TASK_SLICE_INFO_WHERE}'
 
@@ -249,7 +250,7 @@ UPDATE tbl_task SET
   "status_msg"  = $msg,
   "status_data" = $data
 WHERE
-  ("gdid" = $gdid) AND ("ctag" = $ctag) AND
+  ("gdid" = $gdid) AND
   ("status" IN ({sz.TASK_STATUS_CREATED}, {sz.TASK_STATUS_RUNNING}, {sz.TASK_STATUS_RETRYING}))
 RETURNING "gdid"
 '''
@@ -263,6 +264,27 @@ def _row_to(cls, row):
     data = dict(row)
     data["ctag"] = str(data["ctag"])
     return cls(**data)
+
+
+@contextmanager
+def _db_guard(frm: str):
+    """
+    Wraps raw asyncpg errors of task calls into `AzosError`: bad data -> 400, e.g. constraint/check violations such as
+    args over 256 KB (23xxx), data exceptions (22xxx), client-side argument encoding errors (e.g. int out of smallint range);
+    any other DB error -> 500. Not used by the TID which classifies raw errors via `_is_permanent_error`
+    """
+    try:
+        yield
+    except (asyncpg.exceptions.PostgresError, asyncpg.exceptions.InterfaceError) as cause:
+        bad = isinstance(cause, (asyncpg.exceptions.DataError,
+                                 asyncpg.exceptions.IntegrityConstraintViolationError,
+                                 ValueError))  # client-side argument encoding error is an InterfaceError + ValueError
+        raise AzosError(
+            message=f"{'Bad task data' if bad else 'Task DB error'}: {cause.__class__.__name__}: {cause}",
+            topic="sgamemory",
+            frm=frm,
+            src=400 if bad else 500,
+        ) from cause
 
 #endregion
 
@@ -761,23 +783,25 @@ class PgSGAMemory(SGAMemory):
         sql = (f"{SQL_TASK_LIST}{where_sql} ORDER BY {order_sql}"
                f" LIMIT ${len(params) + 1} OFFSET ${len(params) + 2}")
 
-        async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
-            rows = await conn.fetch(sql, *params, filter.paging_limit, filter.paging_offset)
+        with _db_guard("task_list"):
+            async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
+                rows = await conn.fetch(sql, *params, filter.paging_limit, filter.paging_offset)
 
         return [_row_to(TaskInfo, row) for row in rows]
 
     @override
     async def task_info(self, handle: TaskHandle, details: bool = False) -> TaskInfo | TaskDetailedInfo | None:
         """
-        Returns task information by handle (both `g_task` and `ctag` must match), or None if not found.
+        Returns task information by handle `g_task`, or None if not found.
         With `details` returns `TaskDetailedInfo` including args, status data and creator info.
         """
         if not self.is_daemon_active or self._pgc is None:
             return None
 
         sql = SQL_TASK_INFO_DETAILED if details else SQL_TASK_INFO
-        async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
-            row = await conn.fetchrow(*bind(sql, gdid=handle.g_task, ctag=handle.ctag))
+        with _db_guard("task_info"):
+            async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
+                row = await conn.fetchrow(*bind(sql, gdid=handle.g_task))
 
         if row is None:
             return None
@@ -792,27 +816,29 @@ class PgSGAMemory(SGAMemory):
         if not self.is_daemon_active or self._pgc is None:
             return None
 
-        async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
-            rows = await conn.fetch(*bind(SQL_TASK_SLICE_LIST, g_task=handle.g_task, ctag=handle.ctag))
-            # A task always has slices (§5.4), so an empty result normally means "no such task", but check to be exact
-            if not rows:
-                exists = await conn.fetchval(*bind(SQL_TASK_EXISTS, gdid=handle.g_task, ctag=handle.ctag))
-                return [] if exists else None
+        with _db_guard("task_slice_list"):
+            async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
+                rows = await conn.fetch(*bind(SQL_TASK_SLICE_LIST, g_task=handle.g_task))
+                # A task always has slices (§5.4), so an empty result normally means "no such task", but check to be exact
+                if not rows:
+                    exists = await conn.fetchval(*bind(SQL_TASK_EXISTS, gdid=handle.g_task))
+                    return [] if exists else None
 
         return [_row_to(TaskSliceInfo, row) for row in rows]
 
     @override
     async def task_slice_info(self, handle: TaskSliceHandle, details: bool = False) -> TaskSliceInfo | TaskSliceDetailedInfo | None:
         """
-        Returns task slice information by handle (`g_slice`, `g_task` and `ctag` must all match), or None if not found.
+        Returns task slice information by handle (`g_slice` of task `g_task`), or None if not found.
         With `details` returns `TaskSliceDetailedInfo` including slice args and result.
         """
         if not self.is_daemon_active or self._pgc is None:
             return None
 
         sql = SQL_TASK_SLICE_INFO_DETAILED if details else SQL_TASK_SLICE_INFO
-        async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
-            row = await conn.fetchrow(*bind(sql, g_slice=handle.g_slice, g_task=handle.g_task, ctag=handle.ctag))
+        with _db_guard("task_slice_info"):
+            async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
+                row = await conn.fetchrow(*bind(sql, g_slice=handle.g_slice, g_task=handle.g_task))
 
         if row is None:
             return None
@@ -875,11 +901,12 @@ class PgSGAMemory(SGAMemory):
             for seq, slc in enumerate(args.slices)
         ]
 
-        async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
-            async with conn.transaction():
-                await conn.execute(*task_stmt)
-                # all slice statements share the same compiled SQL text, only args differ
-                await conn.executemany(slice_stmts[0][0], [stmt[1:] for stmt in slice_stmts])
+        with _db_guard("task_create"):
+            async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
+                async with conn.transaction():
+                    await conn.execute(*task_stmt)
+                    # all slice statements share the same compiled SQL text, only args differ
+                    await conn.executemany(slice_stmts[0][0], [stmt[1:] for stmt in slice_stmts])
 
         self._log.info(f"Created task {g_task} ctag={ctag} `{args.title}` for {args.app}:{args.component} "
                        f"with {len(slice_stmts)} slice(s)")
@@ -898,22 +925,23 @@ class PgSGAMemory(SGAMemory):
 
         now = Ambient.utc_now()
         host = self.chassis.host[:sz.HOST_MAX_LEN]
-        async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
-            async with conn.transaction():
-                srow = await conn.fetchrow(*bind(
-                    SQL_TASK_SLICE_ACQUIRE, app=app, cmp=component, now=now, host=host,
-                    bo_base=self._slice_backoff_base_sec, bo_cap=self._slice_backoff_cap_sec))
-                if srow is None:
-                    return None
+        with _db_guard("task_slice_acquire"):
+            async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
+                async with conn.transaction():
+                    srow = await conn.fetchrow(*bind(
+                        SQL_TASK_SLICE_ACQUIRE, app=app, cmp=component, now=now, host=host,
+                        bo_base=self._slice_backoff_base_sec, bo_cap=self._slice_backoff_cap_sec))
+                    if srow is None:
+                        return None
 
-                trow = await conn.fetchrow(*bind(SQL_TASK_INFO_DETAILED, gdid=srow["g_task"], ctag=srow["ctag"]))
-                if trow is None:  # can not happen: FK protects the task row, but never hand out a slice without its task
-                    raise AzosError(
-                        message=f"Task {srow['g_task']} of acquired slice {srow['gdid']} not found",
-                        topic="sgamemory",
-                        frm=f"task_slice_acquire(app=`{app}`, component=`{component}`)",
-                        src=500,
-                    )
+                    trow = await conn.fetchrow(*bind(SQL_TASK_INFO_DETAILED, gdid=srow["g_task"]))
+                    if trow is None:  # can not happen: FK protects the task row, but never hand out a slice without its task
+                        raise AzosError(
+                            message=f"Task {srow['g_task']} of acquired slice {srow['gdid']} not found",
+                            topic="sgamemory",
+                            frm=f"task_slice_acquire(app=`{app}`, component=`{component}`)",
+                            src=500,
+                        )
 
         return TaskAcquiredSlice(task=_row_to(TaskDetailedInfo, trow), slice=_row_to(TaskSliceDetailedInfo, srow))
 
@@ -949,11 +977,12 @@ class PgSGAMemory(SGAMemory):
         """Executes a guarded slice release statement, logging the outcome"""
         assert self._pgc is not None
         slc = acquired.slice
-        async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
-            status = await conn.fetchval(*bind(
-                sql, g_slice=slc.gdid, g_task=slc.g_task, run_count=slc.run_count,
-                now=Ambient.utc_now(), host=self.chassis.host[:sz.HOST_MAX_LEN],
-                msg=message[:sz.TASK_STATUS_MSG_MAX_LEN] if message else None, result=result))
+        with _db_guard("_task_slice_release"):
+            async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
+                status = await conn.fetchval(*bind(
+                    sql, g_slice=slc.gdid, g_task=slc.g_task, run_count=slc.run_count,
+                    now=Ambient.utc_now(), host=self.chassis.host[:sz.HOST_MAX_LEN],
+                    msg=message[:sz.TASK_STATUS_MSG_MAX_LEN] if message else None, result=result))
 
         if status is None:
             self._log.warning(f"Dropped stale release of slice {slc.gdid} run #{slc.run_count} of task {slc.g_task} "
@@ -982,11 +1011,12 @@ class PgSGAMemory(SGAMemory):
         if not self.is_daemon_active or self._pgc is None:
             return False
 
-        async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
-            was = await conn.fetchval(*bind(
-                sql, gdid=handle.g_task, ctag=handle.ctag,
-                now=Ambient.utc_now(), host=self.chassis.host[:sz.HOST_MAX_LEN],
-                msg=message[:sz.TASK_STATUS_MSG_MAX_LEN] if message else None, data=data))
+        with _db_guard("_task_terminate"):
+            async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
+                was = await conn.fetchval(*bind(
+                    sql, gdid=handle.g_task,
+                    now=Ambient.utc_now(), host=self.chassis.host[:sz.HOST_MAX_LEN],
+                    msg=message[:sz.TASK_STATUS_MSG_MAX_LEN] if message else None, data=data))
 
         if was is None:
             return False
