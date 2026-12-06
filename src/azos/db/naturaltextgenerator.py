@@ -27,8 +27,12 @@ DOMAIN_NAMES: tuple[str, ...] = (
     "google.com", "bing.com", "yahoo.com", "facebook.com", "twitter.com", "github.com", "azoslib.io", "orbitz.com",
     "newegg.com", "ebay.com", "amazon.com", "weather.com", "youtube.com", "wikipedia.org", "google.co.in",
     "live.com", "yandex.ru", "linkedin.com", "vk.com", "reddit.com", "msn.com", "wordpress.com", "mail.ru",
-    "pinterest.com", "alibaba.com", "google.es", "google.ca", "crailgslist.org", "ok.ru", "google.ru",
+    "pinterest.com", "alibaba.com", "google.es", "google.ca", "craigslist.org", "ok.ru", "google.ru",
     "livejournal.com", "rambler.ru", "lenta.ru", "dropbox.com",
+    "instagram.com", "tiktok.com", "whatsapp.com", "baidu.com", "qq.com", "taobao.com", "microsoft.com", "apple.com",
+    "netflix.com", "twitch.tv", "bilibili.com", "naver.com", "sohu.com", "weibo.com", "tmall.com", "paypal.com",
+    "imdb.com", "quora.com", "tumblr.com", "stackoverflow.com", "booking.com", "spotify.com", "zoom.us", "office.com",
+    "gmail.com",
 )
 
 
@@ -63,6 +67,17 @@ POPULAR_FIRST_NAMES: tuple[str, ...] = (
     "Julie", "Amy", "Stephanie", "Rebecca", "Carmen", "Hazel", "Amber", "Eva", "April", "Leslie", "Monica", "Ava",
     "June", "Sally", "Sara", "Erica", "Dolores", "Lynn", "Alicia", "Jill", "Erin", "Marina", "Veronica", "Katie", "Alma",
     "Sue", "Beth", "Jeanne", "Pearl", "Maureen", "Colleen", "Joy", "Claudia",
+    "Christopher", "Matthew", "Joseph", "Thomas", "Paul", "Brian", "Kenneth", "Timothy", "Gregory", "Jason", "Justin",
+    "Brandon", "Aaron", "Nathan", "Henry", "Peter", "Oliver", "Elijah", "Lucas", "Sebastian", "Jack", "Theodore", "Isaac",
+    "Owen", "Hunter", "Levi", "Christian", "Julian", "Leo", "Mia", "Charlotte", "Amelia", "Harper", "Evelyn", "Abigail",
+    "Scarlett", "Chloe", "Victoria", "Zoey", "Nora", "Lily", "Hannah", "Megan", "Rachel", "Jessica", "Ashley",
+    "Samantha", "Amanda", "Melissa", "Michelle",
+    "Aarav", "Vihaan", "Arjun", "Rohan", "Vikram", "Ananya", "Priya", "Anjali", "Meera", "Kavya", "Diya", "Ishaan",
+    "Rahul", "Amit", "Sanjay", "Deepak", "Suresh", "Ravi", "Neha", "Pooja", "Sunita", "Lakshmi", "Kiran", "Anil", "Rajesh",
+    "Miriam", "Esther", "Leah", "Rivka", "Naomi", "Sophie", "Joel", "Asher", "Elias", "Eli", "Ezra", "Noam", "Yonatan",
+    "Shimon", "Yosef", "Chaim", "Mordechai", "Avi", "Dov", "Gershon", "Shlomo", "Ariel", "Tamar", "Dinah", "Shira",
+    "Lukas", "Felix", "Maximilian", "Jan", "Pieter", "Hans", "Klaus", "Stefan", "Anders", "Erik", "Lars", "Magnus", "Ole",
+    "Sven", "Bjorn", "Henrik", "Mikael", "Nils", "Greta", "Ingrid", "Astrid", "Freya", "Elsa", "Liesl", "Gertrud",
 )
 
 
@@ -98,7 +113,21 @@ POPULAR_LAST_NAMES: tuple[str, ...] = (
     "Surendrakrishnan", "Nebaran", "Moldavan", "Chaimovitsch", "Gutenmacher", "Geshefter", "Kutz", "Allyev", "Zarov",
     "Afonin", "Hera", "Ira", "Filipov", "Smith", "Brown", "Jackson", "Johnson", "Adams", "Davis", "Palmer", "Gernicherniutis",
     "Williams", "Miller", "Kozlov", "Fyodorov", "Maximova", "Orloff", "Orlov", "Yakovlev", "Perry", "Miller", "Khmalishvily",
-    "Heart", "Goodman", "Goodwill", "Holyman", "Long", "Fox", "Smith", "Williams", "Brown", "Romanov", "McLoud", "Zaba"
+    "Heart", "Goodman", "Goodwill", "Holyman", "Long", "Fox", "Smith", "Williams", "Brown", "Romanov", "McLoud", "Zaba",
+    "Thompson", "Robinson", "Clark", "Lopez", "Hill", "Green", "Walker", "Hall", "Wright", "Torres", "Nguyen",
+    "Hernandez", "Flores", "Rivera", "Gonzalez", "Ramirez", "Perez", "Campbell", "Mitchell", "Carter", "Roberts",
+    "Phillips", "Turner", "Diaz", "Bailey", "Bennett", "Gray", "Hughes", "Howard", "Ward", "Watson", "Brooks", "Wood",
+    "James", "Sullivan", "Ramos", "Kim", "Patel", "Singh", "Chen", "Wang", "Li", "Zhang", "Liu", "Yang", "Huang", "Wu",
+    "Ortiz", "Morales", "Cruz",
+    "Sharma", "Verma", "Gupta", "Kumar", "Reddy", "Nair", "Iyer", "Mehta", "Shah", "Joshi", "Rao", "Desai", "Kapoor",
+    "Malhotra", "Agarwal", "Mishra", "Pandey", "Yadav", "Chauhan", "Das", "Ghosh", "Mukherjee", "Banerjee", "Menon",
+    "Kulkarni",
+    "Cohen", "Levy", "Goldstein", "Rosenberg", "Friedman", "Shapiro", "Katz", "Klein", "Weiss", "Schwartz", "Feldman",
+    "Schneider", "Greenberg", "Epstein", "Kaplan", "Rosen", "Stern", "Berman", "Ginsburg", "Rubin", "Adler", "Blum",
+    "Horowitz", "Lieberman", "Wolf",
+    "Schmidt", "Schulz", "Fischer", "Weber", "Meyer", "Wagner", "Becker", "Hoffmann", "Zimmermann", "Hartmann",
+    "Lehmann", "Krause", "Brandt", "Rossi", "Ferrari", "Bianchi", "Dubois", "Kowalski", "Andersson", "Johansson",
+    "Karlsson", "Nilsson", "Eriksson", "Hansen", "Pedersen",
 )
 
 
@@ -129,7 +158,9 @@ POPULAR_CITY_NAMES: tuple[str, ...] = (
     "North Royalton", "Seattle", "Denver", "Boston", "Nashville", "Brighton", "Albuquerque", "Omaha", "Oakland",
     "Raleigh", "Belgorod", "Belgrade", "Sofia", "Sevastopol", "Khersones", "Miami", "Atlanta", "Baltimore", "Tucson",
     "Newark", "Henderson", "Lincoln", "Greensboro", "Toledo", "Winston-Salem", "Chesapeake", "Richmond", "Tampa",
-    "Chattanooga", "Choochoo", "Orlando"
+    "Chattanooga", "Choochoo", "Orlando", "Tokyo", "Beijing", "Shanghai", "Mumbai", "Cairo", "Lagos", "Istanbul",
+    "Mexico City", "Buenos Aires", "Berlin", "Madrid", "Rome", "Vienna", "Prague", "Warsaw", "Dublin", "Stockholm",
+    "Houston", "Chicago", "San Francisco", "Charlotte", "Columbus", "Memphis", "Milwaukee", "Las Vegas",
 )
 
 
