@@ -274,8 +274,12 @@ Hence R-NEW-1 can only legitimately fire on a malformed/foreign-inserted task.
 ### 6.1 Cycle
 Each cycle (period default 15 s; jittered ±20 %), per TID instance:
 
-1. **Phase 1 – slice reaper** (§5.3), bounded batch.
-2. **Phase 2 – task stamping**, repeated in bounded batches until a batch returns fewer than `batch_size` rows or cycle time budget is exhausted.
+1. **Phase 1 – slice reaper** (§5.3), one bounded batch.
+2. **Phase 2 – task stamping**, one keyset page of `batch_size` tasks (§6.2).
+
+No looping within a cycle and no cycle time budget: the daemon loop is the loop and the keyset cursor carries over between cycles,
+so a full sweep of live tasks takes ~`ceil(live tasks / batch_size)` cycles. Status latency is acceptable by design (eventual consistency);
+raise `batch_size` for large live task counts. Each cycle is two short transactions, so other daemon steps are never delayed and stop is prompt.
 
 ### 6.2 Task batch selection — keyset, not `ORDER BY status_utc`
 Rule R-G3 means unchanged waiting tasks keep an old `status_utc`; ordering by it with `LIMIT` would **starve** newer tasks behind permanently
@@ -364,7 +368,6 @@ Both are SGA API methods taking a `TaskHandle` (`g_task`); neither is ever issue
 |---|---|---|
 | `tid.period_sec` | 15 | cycle period (±20 % jitter) |
 | `tid.batch_size` | 200 | tasks per transaction |
-| `tid.cycle_budget_sec` | 30 | max time per cycle |
 | `tid.expiry_grace_sec` | 60 | `grace` of R-RUN-4 |
 | `slice.backoff_base_sec` / `slice.backoff_cap_sec` | 5 / 300 | back-off (§5.2) |
 | `tid.statement_timeout_ms` | 10000 | session timeouts |
@@ -377,7 +380,7 @@ Both are SGA API methods taking a `TaskHandle` (`g_task`); neither is ever issue
   `expired before start`, `expired while running`, `antecedent missing`, `antecedent outcome`, `no slices`, `abandoned` (slice). `400`/`550` messages are supplied by the caller of `task_set_bad_request` / `task_kill`.
 - Log every stamp (structured, see APM logging) at INFO with `ctag` as correlation, old→new status, rule id (`R-RUN-3`…), `N/S/F/R/X/C`.
 - Counters per cycle: tasks examined / stamped per target status / skipped-locked / cycle duration / slices reaped.
-- WARN if a cycle exceeds its budget or `skipped-locked` ratio is persistently high.
+- WARN if `skipped-locked` ratio is persistently high.
 
 ---
 

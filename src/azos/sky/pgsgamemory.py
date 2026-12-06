@@ -220,7 +220,6 @@ class PgSGAMemory(SGAMemory):
         self._slot_list_xlat = PgASTXlat(SLOT_LIST_ALLOWED_FIELDS)
         # TID config (memory.tasks.prd.md §8)
         self._tid_batch_size       = min(1000, max(1, config.as_int('tid_batch_size') or 200))
-        self._tid_cycle_budget_s   = max(1.0, config.as_float('tid_cycle_budget_sec') or 30.0)
         self._tid_grace            = timedelta(seconds=max(0.0, config.as_float('tid_expiry_grace_sec') or 60.0))
         self._tid_statement_ms     = max(100, config.as_int('tid_statement_timeout_ms') or 10000)
         self._tid_cursor           = 0  # keyset cursor, instance-local state only
@@ -490,7 +489,9 @@ class PgSGAMemory(SGAMemory):
     @override
     async def ensure_task_invariants(self):
         """
-        TID: phase 1 reaps abandoned slices, phase 2 stamps task statuses from slice state in keyset-paged batches.
+        TID: phase 1 reaps one batch of abandoned slices, phase 2 stamps one keyset page of task statuses from slice state.
+        Exactly one batch of each per call (no looping): the daemon loop is the loop and the keyset cursor carries over
+        between calls, so a full sweep takes ~ceil(live tasks / batch size) daemon cycles; latency is acceptable by design.
         Uses only row locks with SKIP LOCKED (no mutexes) so any number of instances can run concurrently.
         Errors leak to `_run_step`: an aborted cycle is safe as the TID keeps no state beyond the cursor and
         every batch is its own transaction. See memory.tasks.prd.md §6.
@@ -498,38 +499,27 @@ class PgSGAMemory(SGAMemory):
         if not self.is_daemon_active or self._pgc is None: return
 
         started = perf_counter()
-        examined = 0
         stamped: dict[int, int] = {}
-        reaped = await self._tid_reap_slices(started)
-        while self.is_daemon_active and perf_counter() - started < self._tid_cycle_budget_s:
-            cnt = await self._tid_stamp_batch(stamped)
-            examined += cnt
-            if cnt < self._tid_batch_size: break
-        else:
-            if self.is_daemon_active:
-                self._log.warning(f"TID cycle exceeded budget of {self._tid_cycle_budget_s} s")
+        reaped = await self._tid_reap_slices()
+        examined = await self._tid_stamp_batch(stamped) if self.is_daemon_active else 0
 
         elapsed_ms = (perf_counter() - started) * 1000
         if examined or reaped or stamped:
             self._log.info(f"TID cycle: examined={examined} stamped={stamped} reaped={reaped} in {elapsed_ms:.2f} ms")
 
-    async def _tid_reap_slices(self, started: float) -> int:
-        """Phase 1: fails/retries abandoned in-flight slices in bounded batches; returns the count reaped"""
+    async def _tid_reap_slices(self) -> int:
+        """Phase 1: fails/retries one bounded batch of abandoned in-flight slices; returns the count reaped"""
         assert self._pgc is not None
-        total = 0
         host = self.chassis.host[:sz.ENTITY_ID_MAX_LEN]
-        while perf_counter() - started < self._tid_cycle_budget_s:
-            async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
-                async with conn.transaction():
-                    await conn.execute(f"SET LOCAL statement_timeout = {int(self._tid_statement_ms)}")
-                    now = await conn.fetchval("SELECT (now() AT TIME ZONE 'UTC')")
-                    rows = await conn.fetch(*bind(SQL_TID_REAP_SLICES + ' RETURNING s."gdid", s."g_task", s."status"',
-                                                  now=now, host=host, batch=self._tid_batch_size))
-            for row in rows:
-                self._log.info(f"TID reaped abandoned slice {row['gdid']} of task {row['g_task']} -> {row['status']}")
-            total += len(rows)
-            if len(rows) < self._tid_batch_size: break
-        return total
+        async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
+            async with conn.transaction():
+                await conn.execute(f"SET LOCAL statement_timeout = {int(self._tid_statement_ms)}")
+                now = await conn.fetchval("SELECT (now() AT TIME ZONE 'UTC')")
+                rows = await conn.fetch(*bind(SQL_TID_REAP_SLICES + ' RETURNING s."gdid", s."g_task", s."status"',
+                                              now=now, host=host, batch=self._tid_batch_size))
+        for row in rows:
+            self._log.info(f"TID reaped abandoned slice {row['gdid']} of task {row['g_task']} -> {row['status']}")
+        return len(rows)
 
     async def _tid_stamp_batch(self, stamped: dict[int, int]) -> int:
         """
