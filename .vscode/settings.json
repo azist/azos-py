@@ -70,5 +70,5 @@
     "editor.fontFamily": "'Droid Sans Mono', monospace",
     "python.analysis.typeCheckingMode": "standard",
     "editor.fontSize": 14,
-    "window.zoomLevel": 1
+    "window.zoomLevel": 0.5
 }
