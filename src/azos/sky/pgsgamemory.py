@@ -100,6 +100,10 @@ SELECT count(*) FROM deleted'''
 #region *** TASK SQL ***
 # Status values are SQL literals, never parameters, so the planner can prove partial index predicates (memory.tasks.prd.md §7.1)
 
+# Acquire spread window `task_acquire_spread` (config): default and max; 1 = off (strict priority order)
+TASK_ACQUIRE_SPREAD_DFLT = 4
+TASK_ACQUIRE_SPREAD_MAX = 16
+
 # Max length of `TaskInfo.args_snippet` (a prefix of task args JSON text)
 TASK_ARGS_SNIPPET_LEN = 128
 
@@ -163,16 +167,16 @@ SQL_TASK_SLICE_INSERT = f'''INSERT INTO tbl_taskslice
 VALUES
 ($gdid, $g_task, $seq, $title, '', NULL, {sz.SLICE_STATUS_CREATED}, $host, NULL, $now, $args, NULL, 0)'''
 
-# Slice eligibility predicate of acquire for a slice aliased `{a}`: status 0, or status 120 after back-off
+# Slice eligibility predicate of acquire for a slice aliased `{alias}`: status 0, or status 120 after back-off
 # `min(cap, base * 2^(run_count-1))` with a deterministic per-slice jitter of ±20% (spreads retries of slices that failed
 # together). The exponent is clamped to avoid float overflow. Status literals keep `idx_taskslice_pending` provable
-def _sql_slice_eligible(a: str) -> str:
-    return f'''({a}."status" IN ({sz.SLICE_STATUS_CREATED}, {sz.SLICE_STATUS_RETRYING})) AND
+def _sql_slice_eligible(alias: str) -> str:
+    return f'''({alias}."status" IN ({sz.SLICE_STATUS_CREATED}, {sz.SLICE_STATUS_RETRYING})) AND
     (
-      {a}."status" = {sz.SLICE_STATUS_CREATED} OR
-      {a}."status_utc"
-        + least($bo_cap, $bo_base * power(2, least(greatest({a}."run_count", 1) - 1, 30)))
-        * (0.8 + 0.4 * (abs({a}."gdid") % 1000) / 1000.0)
+      {alias}."status" = {sz.SLICE_STATUS_CREATED} OR
+      {alias}."status_utc"
+        + least($bo_cap, $bo_base * power(2, least(greatest({alias}."run_count", 1) - 1, 30)))
+        * (0.8 + 0.4 * (abs({alias}."gdid") % 1000) / 1000.0)
         * interval '1 second' <= $now
     )'''
 
@@ -191,19 +195,24 @@ _SQL_ACQ_TASK_COLS = ", ".join(f'{expr} AS "{_ACQ_TASK_PREFIX}{name}"' for expr,
     ('t."crt_actor"', "crt_actor"), ('t."crt_origin"', "crt_origin"),
 ))
 
-# Acquires one pending slice for [app, cmp] in ONE statement (memory.tasks.prd.md §7.1) with two CTEs, never sorting the backlog:
-#   tk   = the top-priority task (nice, sd_utc, gdid) in 100/120, not past `ed_utc`, which has an eligible slice NOW.
-#          Walks `idx_task_runq` in priority order and stops at the first task whose EXISTS probe (`idx_taskslice_pending`)
+# Acquires one pending slice for [app, cmp] in ONE statement (memory.tasks.prd.md §7.1) with CTEs, never sorting the backlog:
+#   top/grp/tk = a top-priority task (nice, sd_utc, gdid) in 100/120, not past `ed_utc`, which has an eligible slice NOW.
+#          Walks `idx_task_runq` in priority order and stops after `$spread` tasks whose EXISTS probe (`idx_taskslice_pending`)
 #          hits, so tasks with all remaining slices in flight/back-off/done never block the queue. Reads, never locks, tasks
 #   cand = the lowest-seq eligible slice of that task. The task id is a scalar sub-select (a constant for the planner), so
 #          `idx_taskslice_pending` (g_task, seq) yields seq order without a Sort; FOR UPDATE SKIP LOCKED makes concurrent
 #          workers take different slices of the same task.
 # Row-locks ONLY the slice row (§6.3). `s.status IN (0, 120)` is re-checked by the UPDATE to guard against a concurrent
 # acquire which committed between the snapshot and the lock. Returns slice columns plus `t_`-prefixed task detail columns
+#
+# Spread (avoids all workers converging on the same task): `top` takes up to `$spread` (1..16) tasks with eligible work,
+# `grp` keeps only those of the best (lowest) nice level so spreading never jumps to a lower priority, and `tk` picks the
+# `($skip mod cnt)`-th of them (`$skip` rotates per call, phase-shifted per process instance), so the pick is never empty
+# while any task has work and is shared evenly. `$spread = 1` yields strict priority order (nice, sd_utc, gdid)
 SQL_TASK_SLICE_ACQUIRE = f'''
-WITH tk AS (
+WITH top AS (
   SELECT
-    t."gdid"
+    t."gdid", t."nice", t."sd_utc"
   FROM
     tbl_task t
   WHERE
@@ -215,7 +224,20 @@ WITH tk AS (
     )
   ORDER BY
     t."nice", t."sd_utc", t."gdid"
-  LIMIT 1
+  LIMIT $spread
+),
+grp AS (
+  SELECT
+    "gdid",
+    row_number() OVER (ORDER BY "sd_utc", "gdid") AS "k",
+    count(*)     OVER ()                          AS "cnt"
+  FROM
+    top
+  WHERE
+    "nice" = (SELECT min("nice") FROM top)
+),
+tk AS (
+  SELECT "gdid" FROM grp WHERE "k" = ($skip % "cnt") + 1
 ),
 cand AS (
   SELECT
@@ -473,6 +495,10 @@ class PgSGAMemory(SGAMemory):
         self._tid_grace            = timedelta(seconds=max(0.0, config.as_float('tid_expiry_grace_sec') or 60.0))
         self._tid_statement_ms     = max(100, config.as_int('tid_statement_timeout_ms') or 10000)
         self._tid_cursor           = 0  # keyset cursor, instance-local state only
+        # Acquire spread (see SQL_TASK_SLICE_ACQUIRE): window of best-priority tasks workers rotate over, 1 = off.
+        # The rotation counter is phase-shifted by the process instance id so that processes do not move in lockstep
+        self._task_acquire_spread  = min(TASK_ACQUIRE_SPREAD_MAX, max(1, config.as_int('task_acquire_spread') or TASK_ACQUIRE_SPREAD_DFLT))
+        self._task_acquire_skip    = int(chassis.instance_id, 16) % self._task_acquire_spread
 
     @override
     async def __aenter__(self) -> IAsyncDaemonControl:
@@ -961,6 +987,12 @@ class PgSGAMemory(SGAMemory):
                        f"with {len(slice_stmts)} slice(s)")
         return TaskHandle(g_task=g_task, ctag=ctag)
 
+    def _next_acquire_skip(self) -> int:
+        """Returns the acquire spread skip for this call and advances the per-process rotation 0..spread-1"""
+        skip = self._task_acquire_skip
+        self._task_acquire_skip = (skip + 1) % self._task_acquire_spread
+        return skip
+
     @override
     async def task_slice_acquire(self, app: str, component: str) -> TaskAcquiredSlice | None:
         """
@@ -978,7 +1010,8 @@ class PgSGAMemory(SGAMemory):
             async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
                 row = await conn.fetchrow(*bind(
                     SQL_TASK_SLICE_ACQUIRE, app=app, cmp=component, now=now, host=host,
-                    bo_base=self._slice_backoff_base_sec, bo_cap=self._slice_backoff_cap_sec))
+                    bo_base=self._slice_backoff_base_sec, bo_cap=self._slice_backoff_cap_sec,
+                    spread=self._task_acquire_spread, skip=self._next_acquire_skip()))
 
         return _split_acquired(row) if row is not None else None
 

@@ -336,6 +336,9 @@ Decisions on *transient* facts (`C`, `X`, `R` counts alone) only produce **no-op
 - Only pick slices whose task has `status IN (100, 120)` **and** `now < ed_utc` (i.e. **0 is not acquirable**; the TID gates start).
 - Pick slices with `status = 0`, or `status = 120 AND now >= status_utc + backoff(run_count)`.
 - Match `task.app = :app AND task.cmp = :cmp`; order by `task.nice` (then `task.sd_utc`, `slice.seq`).
+  Spread: so that workers do not all converge on the same task, each call takes the first `task_acquire_spread` tasks having eligible work,
+  keeps those of the best (lowest) `nice` only (never jumps a priority level), and picks the `(skip mod count)`-th of them, where `skip`
+  rotates `0..spread-1` per call, phase-shifted by the process instance id. `task_acquire_spread = 1` is strict order.
 - Lock with `FOR UPDATE OF slice SKIP LOCKED`; set `status = 100, run_count = run_count + 1, start_utc = now, start_host, status_utc = now, status_host`.
 
 **Status values are SQL literals, never parameters.** Slice candidates are found via the partial index
@@ -383,6 +386,7 @@ Both are SGA API methods taking a `TaskHandle` (`g_task`); neither is ever issue
 | `tid.expiry_grace_sec` | 60 | `grace` of R-RUN-4 |
 | `slice.backoff_base_sec` / `slice.backoff_cap_sec` | 5 / 300 | back-off (§5.2) |
 | `tid.statement_timeout_ms` | 10000 | session timeouts |
+| `task_acquire_spread` | 4 | acquire spread window over best-priority tasks (§7.1), `1..16`, `1` = off |
 
 ---
 
