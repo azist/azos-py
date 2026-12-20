@@ -252,6 +252,11 @@ create index "idx_task_antecedent" on "tbl_task" ("g_antecedent");
 -- for LIMIT to stop early; a (status, gdid) index would have to sort the 3 status ranges on every page
 create index "idx_task_active" on "tbl_task" ("gdid") where "status" in (0, 100, 120);
 
+-- Slice acquire run queue (memory.tasks.prd.md §7.1), CTE `tk`: running tasks of app:cmp already in priority order
+-- `(nice, sd_utc, gdid)`, so the acquire walks tasks lazily and stops at the first one having an eligible slice
+-- instead of sorting all running tasks. PARTIAL on running statuses (100, 120): only those are acquirable
+create index "idx_task_runq" on "tbl_task" ("app", "cmp", "nice", "sd_utc", "gdid") where "status" in (100, 120);
+
 
 -- Slices represent aq unit of actual work performed by APP:CMP on behalf of a task. A slice is a unit of execution and
 -- status tracking. A task consists of multiple slices which are executed in parallel by system daemons.
@@ -296,11 +301,13 @@ create table tbl_taskslice
     constraint "chk_taskslice_result_maxsize" check (pg_column_size("result") <= 262144) -- 256 KB
 );
 
--- Slice work-queue index used by (memory.tasks.prd.md §5.3, §7.1):
---   TID reaper:  status = 100 AND start_utc < now - task.slice_timeout_sec  (for 100, status_utc = start_utc: acquire sets both)
---   Acquire:     status = 0 OR (status = 120 AND now >= status_utc + backoff(run_count))
--- PARTIAL on non-final statuses: final slices (200/500) are the bulk of the table and are never queued again, so the index
--- holds only the live work queue (plus leftovers of terminal tasks, §7.2) and stays small.
--- Not INCLUDE-covering on purpose: both queries row-lock the slice (FOR UPDATE SKIP LOCKED) so they visit the heap anyway,
--- and the per-task aggregate of TID phase 2 is served by "uk_taskslice" ("g_task", "seq")
-create index "idx_taskslice_queue" on "tbl_taskslice" ("status", "status_utc") where "status" in (0, 100, 120);
+-- Slice acquire pending queue (memory.tasks.prd.md §7.1): pending slices (0 = never run, 120 = retrying) of ONE task in seq order.
+-- Serves both the EXISTS probe of CTE `tk` (first eligible slice of a task) and CTE `cand` (lowest-seq eligible slice of the
+-- chosen task, task id is a constant there) without sorting. Keyed by g_task: it is only probed for RUNNING tasks, so pending
+-- leftovers of terminal tasks (§7.2) are never scanned, they only take space. Final slices (200/500, the bulk) and
+-- in-flight (100) are excluded. Not INCLUDE-covering on purpose: acquire row-locks the slice so it visits the heap anyway
+create index "idx_taskslice_pending" on "tbl_taskslice" ("g_task", "seq") where "status" in (0, 120);
+
+-- TID reaper (memory.tasks.prd.md §5.3): in-flight slices only `status = 100 AND start_utc < now - task.slice_timeout_sec`.
+-- Holds ~ the number of busy workers, so it is tiny. The per-task aggregate of TID phase 2 is served by "uk_taskslice" ("g_task", "seq")
+create index "idx_taskslice_inflight" on "tbl_taskslice" ("start_utc") where "status" = 100;
