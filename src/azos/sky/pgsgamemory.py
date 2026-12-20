@@ -4,10 +4,13 @@ Provides `PgSGAMemory` implementing `SGAMemory` base class using Postgres SQL
 Copyright (C) 2020 - 2026 Azist, MIT License
 """
 
+import asyncio
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from time import perf_counter
+from itertools import count
+from random import uniform
+from time import monotonic, perf_counter
 from typing import override
 from uuid import uuid4
 
@@ -103,6 +106,13 @@ SELECT count(*) FROM deleted'''
 # Acquire spread window `task_acquire_spread` (config): default and max; 1 = off (strict priority order)
 TASK_ACQUIRE_SPREAD_DFLT = 4
 TASK_ACQUIRE_SPREAD_MAX = 16
+
+# Slice release retry on transient DB errors: total budget `acquired_task_release_budget` (config, seconds) default and max;
+# additive back-off: delays of the first attempts, then the last one repeats, each plus a random jitter of 0..JITTER
+RELEASE_BUDGET_DFLT_SEC = 100.0
+RELEASE_BUDGET_MAX_SEC = 600.0
+RELEASE_RETRY_DELAYS_SEC = (2.0, 4.0, 7.0)
+RELEASE_RETRY_JITTER_SEC = 0.3
 
 # Max length of `TaskInfo.args_snippet` (a prefix of task args JSON text)
 TASK_ARGS_SNIPPET_LEN = 128
@@ -337,6 +347,22 @@ def _split_acquired(row) -> TaskAcquiredSlice:
     return TaskAcquiredSlice(task=_row_to(TaskDetailedInfo, task), slice=_row_to(TaskSliceDetailedInfo, slc))
 
 
+def _is_transient_db_error(err: Exception) -> bool:
+    """
+    True for DB errors which may heal by retrying the same statement: connection loss/failure (08xxx), server
+    shutdown/switchover (57P01 admin, 57P02 crash, 57P03 cannot connect now), too many connections (53300) and
+    network/connect timeouts (OSError incl. TimeoutError). Bad data, constraint violations, closed pool etc. are not transient
+    """
+    return isinstance(err, (
+        asyncpg.exceptions.PostgresConnectionError,
+        asyncpg.exceptions.AdminShutdownError,
+        asyncpg.exceptions.CrashShutdownError,
+        asyncpg.exceptions.CannotConnectNowError,
+        asyncpg.exceptions.TooManyConnectionsError,
+        OSError,
+    ))
+
+
 @contextmanager
 def _db_guard(frm: str):
     """
@@ -499,6 +525,9 @@ class PgSGAMemory(SGAMemory):
         # The rotation counter is phase-shifted by the process instance id so that processes do not move in lockstep
         self._task_acquire_spread  = min(TASK_ACQUIRE_SPREAD_MAX, max(1, config.as_int('task_acquire_spread') or TASK_ACQUIRE_SPREAD_DFLT))
         self._task_acquire_skip    = int(chassis.instance_id, 16) % self._task_acquire_spread
+        # Total time budget of retrying a slice release on transient DB errors (failover etc.), 0 = no retries
+        budget = config.as_float('acquired_task_release_budget')
+        self._release_budget_sec   = min(RELEASE_BUDGET_MAX_SEC, max(0.0, RELEASE_BUDGET_DFLT_SEC if budget is None else budget))
 
     @override
     async def __aenter__(self) -> IAsyncDaemonControl:
@@ -1044,15 +1073,36 @@ class PgSGAMemory(SGAMemory):
         await self._task_slice_release(SQL_TASK_SLICE_RELEASE_SUCCESS, acquired, message, result)
 
     async def _task_slice_release(self, sql: str, acquired: TaskAcquiredSlice, message: str, result: dict | None) -> None:
-        """Executes a guarded slice release statement, logging the outcome"""
-        assert self._pgc is not None
+        """
+        Executes a guarded slice release statement, logging the outcome.
+        Transient DB errors (connection loss, failover/switchover, server shutdown, too many connections) are retried with
+        additive back-off (`RELEASE_RETRY_DELAYS_SEC` + jitter) within `acquired_task_release_budget` seconds, then the last
+        error leaks. Retrying is idempotent: the release guard (status 100 AND run_count) turns a retry of an attempt which
+        did commit (response lost) or which is no longer current into a no-op (logged as stale release)
+        """
+        pgc = self._pgc
+        assert pgc is not None
         slc = acquired.slice
+        stmt = bind(
+            sql, g_slice=slc.gdid, g_task=slc.g_task, run_count=slc.run_count,
+            now=Ambient.utc_now(), host=self.chassis.host[:sz.HOST_MAX_LEN],  # `now` = completion time, kept across retries
+            msg=message[:sz.TASK_STATUS_MSG_MAX_LEN] if message else None, result=result)
+
+        status = None
+        started = monotonic()
         with _db_guard("_task_slice_release"):
-            async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
-                status = await conn.fetchval(*bind(
-                    sql, g_slice=slc.gdid, g_task=slc.g_task, run_count=slc.run_count,
-                    now=Ambient.utc_now(), host=self.chassis.host[:sz.HOST_MAX_LEN],
-                    msg=message[:sz.TASK_STATUS_MSG_MAX_LEN] if message else None, result=result))
+            for attempt in count():
+                try:
+                    async with pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
+                        status = await conn.fetchval(*stmt)
+                    break
+                except Exception as err:
+                    if not _is_transient_db_error(err): raise
+                    delay = RELEASE_RETRY_DELAYS_SEC[min(attempt, len(RELEASE_RETRY_DELAYS_SEC) - 1)] + uniform(0, RELEASE_RETRY_JITTER_SEC)
+                    if monotonic() - started + delay > self._release_budget_sec: raise
+                    self._log.warning(f"Release of slice {slc.gdid} run #{slc.run_count} of task {slc.g_task} ctag={slc.ctag} "
+                                      f"failed (attempt {attempt + 1}), retrying in {delay:.1f} s: {err.__class__.__name__}: {err}")
+                    await asyncio.sleep(delay)
 
         if status is None:
             self._log.warning(f"Dropped stale release of slice {slc.gdid} run #{slc.run_count} of task {slc.g_task} "

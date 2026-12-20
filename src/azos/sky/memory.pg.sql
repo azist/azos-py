@@ -230,6 +230,14 @@ create table tbl_task
     -- and we still want to keep this task
     constraint "chk_task_args_maxsize" check (pg_column_size("args") <= 262144), -- 256 KB
     constraint "chk_task_sdata_maxsize" check (pg_column_size("status_data") <= 262144) -- 256 KB
+)
+-- Autovacuum by ABSOLUTE thresholds (scale factor 0): the terminal task history grows unbounded, so a % based trigger
+-- would almost never fire while the small hot set churns. Status stamps are non-HOT updates ("status" is indexed and in
+-- partial index predicates) leaving stale entries in "idx_task_active"/"idx_task_runq" walked by TID and acquire.
+-- Frequent ANALYZE keeps planner stats of the fast-moving status distribution fresh for the partial indexes
+with (
+    autovacuum_vacuum_scale_factor  = 0, autovacuum_vacuum_threshold  = 1000,
+    autovacuum_analyze_scale_factor = 0, autovacuum_analyze_threshold = 1000
 );
 
 create index "idx_task_status" on "tbl_task" ("status", "app", "cmp");
@@ -299,6 +307,13 @@ create table tbl_taskslice
     constraint "fk_taskslice_task" foreign key ("g_task") references "tbl_task"("gdid"),
     constraint "chk_taskslice_args_maxsize" check (pg_column_size("args") <= 262144), -- 256 KB
     constraint "chk_taskslice_result_maxsize" check (pg_column_size("result") <= 262144) -- 256 KB
+)
+-- Autovacuum by ABSOLUTE thresholds (scale factor 0), the highest-churn table: every slice execution makes 2-3 non-HOT
+-- updates whose stale "idx_taskslice_pending" entries pile up at the low-seq start of each task range walked by acquire.
+-- Frequent vacuum/ANALYZE keeps that walk short and the planner stats of the status distribution fresh
+with (
+    autovacuum_vacuum_scale_factor  = 0, autovacuum_vacuum_threshold  = 10000,
+    autovacuum_analyze_scale_factor = 0, autovacuum_analyze_threshold = 10000
 );
 
 -- Slice acquire pending queue (memory.tasks.prd.md §7.1): pending slices (0 = never run, 120 = retrying) of ONE task in seq order.
