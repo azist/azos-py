@@ -24,6 +24,7 @@
         "evar",
         "evars",
         "excs",
+        "executemany",
         "factoryutils",
         "fetchrow",
         "fetchval",
