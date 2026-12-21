@@ -193,6 +193,60 @@ class AzLogRecordJsonFormatter(AzLogRecordFormatter):
         return safe_json_dumps(log_record)
 
 
+GKE_LOG_KEY_MAP = {
+    "lvl": "severity",
+    "msg": "message"
+}
+
+GKE_LOG_MAX_LEN = 200 * 1000
+GKE_LOG_SNIPPET_LEN = 2 * 1024
+GKE_LOG_MAX_ERROR_LEN = 8 * 1024
+GKE_LOG_MAX_DATA_LEN = 8 * 1024
+
+class AzLogRecordGKEFormatter(AzLogRecordFormatter):
+    """Implements formatter for GKE-specific structured log streaming"""
+
+    def do_format(self, record, log_record):
+        """Formats as terse json for GKE-specific K8s streaming"""
+        gke_record = {GKE_LOG_KEY_MAP.get(k, k): v for k, v in log_record.items()}
+
+        ts_ms = gke_record.get("utc", 0)
+        sec, ms = divmod(ts_ms, 1000)
+
+        gke_record["timestampSeconds"] = sec
+        gke_record["timestampNanos"] = ms * 1_000_000
+
+        # Fluent Bit can not handle polymorphic types in `d` field, so we need to generalize it to string
+        if "d" in gke_record:
+            data_json = safe_json_dumps(gke_record["d"])
+            if len(data_json) > GKE_LOG_MAX_DATA_LEN:
+                data_json = safe_json_dumps({"truncated": f"{data_json[:GKE_LOG_MAX_DATA_LEN]}... [TRUNCATED]"})
+            gke_record["d"] = data_json
+
+        if "error" in gke_record:
+            if (len(gke_record["error"]) > GKE_LOG_MAX_ERROR_LEN):
+                # keep the tail: Python tracebacks end with the `ExcType: message` line
+                gke_record["error"] = f"[TRUNCATED] ...{gke_record['error'][-GKE_LOG_MAX_ERROR_LEN:]}"
+
+        result_json =  safe_json_dumps(gke_record)
+
+        if len(result_json) > GKE_LOG_MAX_LEN:
+            result_json = safe_json_dumps({
+                "id": gke_record["id"],
+                "rel": gke_record["rel"],
+                "chn": gke_record["chn"],
+                "severity": gke_record["severity"],
+                "timestampSeconds": sec,
+                "timestampNanos": ms * 1_000_000,
+                "message": f"{gke_record['message'][:100]}... [TRUNCATED]",
+                "error": gke_record.get("error"),
+                "d": f"{result_json[:GKE_LOG_SNIPPET_LEN]}... [TRUNCATED]"
+            })
+
+        return result_json
+
+
+
 class AzLogRecordVisualFormatter(AzLogRecordFormatter):
     # Map logging level constants to literal color names
     COLOR_MAP = {
@@ -369,6 +423,7 @@ def _activate_az_logging() -> None:
 
     formatter = AzLogRecordVisualFormatter() if mode in ("visual","full") else \
                     AzLogRecordTerseFormatter() if mode in ("terse","short") else \
+                    AzLogRecordGKEFormatter() if mode in ("gke","gcp") else \
                     AzLogRecordJsonFormatter()
 
     handler.setFormatter(formatter)

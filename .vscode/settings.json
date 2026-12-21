@@ -10,6 +10,7 @@
         "asis",
         "asof",
         "AUTOFAIL",
+        "autovacuum",
         "Azist",
         "azos",
         "bootload",
@@ -23,6 +24,7 @@
         "evar",
         "evars",
         "excs",
+        "executemany",
         "factoryutils",
         "fetchrow",
         "fetchval",
@@ -59,7 +61,17 @@
     "workbench.colorCustomizations": {
         "editorRuler.foreground": "#20a0ff40",
         "gitDecoration.ignoredResourceForeground": "#e0701060",
-        "tree.indentGuidesStroke": "#407aff70"
+        "tree.indentGuidesStroke": "#407aff70",
+
+
+        "titleBar.activeBackground": "#20305a",
+        "titleBar.activeForeground": "#84a0ff",
+        "titleBar.inactiveBackground": "#10203a",
+        "titleBar.inactiveForeground": "#84a0ff",
+
+        "statusBar.background": "#20305a",
+        "statusBar.foreground": "#84a0ff"
+
     },
     "editor.mouseWheelZoom": true,
     "files.trimTrailingWhitespace": true,
@@ -70,5 +82,5 @@
     "editor.fontFamily": "'Droid Sans Mono', monospace",
     "python.analysis.typeCheckingMode": "standard",
     "editor.fontSize": 14,
-    "window.zoomLevel": 1
+    "window.zoomLevel": 0.50
 }

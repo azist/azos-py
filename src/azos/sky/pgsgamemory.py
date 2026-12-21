@@ -4,10 +4,13 @@ Provides `PgSGAMemory` implementing `SGAMemory` base class using Postgres SQL
 Copyright (C) 2020 - 2026 Azist, MIT License
 """
 
+import asyncio
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from time import perf_counter
+from itertools import count
+from random import uniform
+from time import monotonic, perf_counter
 from typing import override
 from uuid import uuid4
 
@@ -100,6 +103,17 @@ SELECT count(*) FROM deleted'''
 #region *** TASK SQL ***
 # Status values are SQL literals, never parameters, so the planner can prove partial index predicates (memory.tasks.prd.md §7.1)
 
+# Acquire spread window `task_acquire_spread` (config): default and max; 1 = off (strict priority order)
+TASK_ACQUIRE_SPREAD_DFLT = 4
+TASK_ACQUIRE_SPREAD_MAX = 16
+
+# Slice release retry on transient DB errors: total budget `acquired_task_release_budget` (config, seconds) default and max;
+# additive back-off: delays of the first attempts, then the last one repeats, each plus a random jitter of 0..JITTER
+RELEASE_BUDGET_DFLT_SEC = 100.0
+RELEASE_BUDGET_MAX_SEC = 600.0
+RELEASE_RETRY_DELAYS_SEC = (2.0, 4.0, 7.0)
+RELEASE_RETRY_JITTER_SEC = 0.3
+
 # Max length of `TaskInfo.args_snippet` (a prefix of task args JSON text)
 TASK_ARGS_SNIPPET_LEN = 128
 
@@ -163,33 +177,89 @@ SQL_TASK_SLICE_INSERT = f'''INSERT INTO tbl_taskslice
 VALUES
 ($gdid, $g_task, $seq, $title, '', NULL, {sz.SLICE_STATUS_CREATED}, $host, NULL, $now, $args, NULL, 0)'''
 
-# Acquires one pending slice for [app, cmp] (memory.tasks.prd.md §7.1): only tasks in 100/120 not past `ed_utc`;
-# slices in 0, or in 120 after back-off `min(cap, base * 2^(run_count-1))` with a deterministic per-slice jitter of ±20%
-# (spreads retries of slices that failed together). The exponent is clamped to avoid float overflow.
-# Row-locks ONLY the slice row with SKIP LOCKED: the task row is read, never locked. `s.status IN (0, 120)` is re-checked
-# by the UPDATE to guard against a concurrent acquire which committed between the snapshot and the lock.
-# cand = Candidates CTE
+# Slice eligibility predicate of acquire for a slice aliased `{alias}`: status 0, or status 120 after back-off
+# `min(cap, base * 2^(run_count-1))` with a deterministic per-slice jitter of ±20% (spreads retries of slices that failed
+# together). The exponent is clamped to avoid float overflow. Status literals keep `idx_taskslice_pending` provable
+def _sql_slice_eligible(alias: str) -> str:
+    return f'''({alias}."status" IN ({sz.SLICE_STATUS_CREATED}, {sz.SLICE_STATUS_RETRYING})) AND
+    (
+      {alias}."status" = {sz.SLICE_STATUS_CREATED} OR
+      {alias}."status_utc"
+        + least($bo_cap, $bo_base * power(2, least(greatest({alias}."run_count", 1) - 1, 30)))
+        * (0.8 + 0.4 * (abs({alias}."gdid") % 1000) / 1000.0)
+        * interval '1 second' <= $now
+    )'''
+
+# Task columns of `TaskDetailedInfo` qualified by `t` and prefixed `t_` so they can be returned next to slice columns
+# by the acquire UPDATE (both tables share column names such as gdid/status/args); `_split_acquired()` splits them back
+_ACQ_TASK_PREFIX = "t_"
+_SQL_ACQ_TASK_COLS = ", ".join(f'{expr} AS "{_ACQ_TASK_PREFIX}{name}"' for expr, name in (
+    ('t."gdid"', "gdid"), ('t."ctag"', "ctag"), ('t."title"', "title"), ('t."app"', "app"), ('t."cmp"', "component"),
+    ('t."nice"', "nice"), ('t."sd_utc"', "start_utc"), ('t."ed_utc"', "end_utc"), ('t."mode"', "mode"),
+    ('t."retry_limit"', "retry_limit"), ('t."slice_timeout_sec"', "slice_timeout_sec"), ('t."g_antecedent"', "g_antecedent"),
+    ('t."antecedent_success"', "antecedent_success"), ('t."principal_id"', "principal_id"), ('t."status"', "status"),
+    ('t."status_msg"', "status_msg"), ('t."status_utc"', "status_utc"), ('t."target_id"', "target_id"),
+    (f'left(t."args"::text, {TASK_ARGS_SNIPPET_LEN})', "args_snippet"),
+    ('t."status_host"', "status_host"), ('t."status_data"', "status_data"), ('t."args"', "args"),
+    ('t."crt_app"', "crt_app"), ('t."crt_cmp"', "crt_cmp"), ('t."crt_host"', "crt_host"), ('t."crt_utc"', "crt_utc"),
+    ('t."crt_actor"', "crt_actor"), ('t."crt_origin"', "crt_origin"),
+))
+
+# Acquires one pending slice for [app, cmp] in ONE statement (memory.tasks.prd.md §7.1) with CTEs, never sorting the backlog:
+#   top/grp/tk = a top-priority task (nice, sd_utc, gdid) in 100/120, not past `ed_utc`, which has an eligible slice NOW.
+#          Walks `idx_task_runq` in priority order and stops after `$spread` tasks whose EXISTS probe (`idx_taskslice_pending`)
+#          hits, so tasks with all remaining slices in flight/back-off/done never block the queue. Reads, never locks, tasks
+#   cand = the lowest-seq eligible slice of that task. The task id is a scalar sub-select (a constant for the planner), so
+#          `idx_taskslice_pending` (g_task, seq) yields seq order without a Sort; FOR UPDATE SKIP LOCKED makes concurrent
+#          workers take different slices of the same task.
+# Row-locks ONLY the slice row (§6.3). `s.status IN (0, 120)` is re-checked by the UPDATE to guard against a concurrent
+# acquire which committed between the snapshot and the lock. Returns slice columns plus `t_`-prefixed task detail columns
+#
+# Spread (avoids all workers converging on the same task): `top` takes up to `$spread` (1..16) tasks with eligible work,
+# `grp` keeps only those of the best (lowest) nice level so spreading never jumps to a lower priority, and `tk` picks the
+# `($skip mod cnt)`-th of them (`$skip` rotates per call, phase-shifted per process instance), so the pick is never empty
+# while any task has work and is shared evenly. `$spread = 1` yields strict priority order (nice, sd_utc, gdid)
 SQL_TASK_SLICE_ACQUIRE = f'''
-WITH cand AS (
+WITH top AS (
+  SELECT
+    t."gdid", t."nice", t."sd_utc"
+  FROM
+    tbl_task t
+  WHERE
+    (t."status" IN ({sz.TASK_STATUS_RUNNING}, {sz.TASK_STATUS_RETRYING})) AND
+    (t."app" = $app) AND (t."cmp" = $cmp) AND (t."ed_utc" > $now) AND
+    EXISTS (
+      SELECT 1 FROM tbl_taskslice p
+      WHERE (p."g_task" = t."gdid") AND {_sql_slice_eligible("p")}
+    )
+  ORDER BY
+    t."nice", t."sd_utc", t."gdid"
+  LIMIT $spread
+),
+grp AS (
+  SELECT
+    "gdid",
+    row_number() OVER (ORDER BY "sd_utc", "gdid") AS "k",
+    count(*)     OVER ()                          AS "cnt"
+  FROM
+    top
+  WHERE
+    "nice" = (SELECT min("nice") FROM top)
+),
+tk AS (
+  SELECT "gdid" FROM grp WHERE "k" = ($skip % "cnt") + 1
+),
+cand AS (
   SELECT
     s."gdid"
   FROM
-    tbl_taskslice s JOIN tbl_task t ON t."gdid" = s."g_task"
+    tbl_taskslice s
   WHERE
-    (t."app" = $app) AND (t."cmp" = $cmp) AND
-    (t."status" IN ({sz.TASK_STATUS_RUNNING}, {sz.TASK_STATUS_RETRYING})) AND (t."ed_utc" > $now) AND
-    (s."status" IN ({sz.SLICE_STATUS_CREATED}, {sz.SLICE_STATUS_RETRYING})) AND
-    (
-      s."status" = {sz.SLICE_STATUS_CREATED} OR
-      s."status_utc"
-        + least($bo_cap, $bo_base * power(2, least(greatest(s."run_count", 1) - 1, 30)))
-        * (0.8 + 0.4 * (abs(s."gdid") % 1000) / 1000.0)
-        * interval '1 second' <= $now
-    )
+    (s."g_task" = (SELECT "gdid" FROM tk)) AND {_sql_slice_eligible("s")}
   ORDER BY
-    t."nice", t."sd_utc", s."seq"
+    s."seq"
   LIMIT 1
-  FOR UPDATE OF s SKIP LOCKED
+  FOR UPDATE SKIP LOCKED
 )
 UPDATE tbl_taskslice s SET
   "status"      = {sz.SLICE_STATUS_RUNNING},
@@ -205,7 +275,7 @@ WHERE
   (s."gdid" = c."gdid") AND
   (t."gdid" = s."g_task") AND
   (s."status" IN ({sz.SLICE_STATUS_CREATED}, {sz.SLICE_STATUS_RETRYING}))
-RETURNING {_SQL_SLICE_COLS}, {_SQL_SLICE_DETAIL_COLS}
+RETURNING {_SQL_SLICE_COLS}, {_SQL_SLICE_DETAIL_COLS}, {_SQL_ACQ_TASK_COLS}
 '''
 
 # Release guard of memory.tasks.prd.md §7.3: only the current attempt (status 100 AND same run_count) may be released
@@ -264,6 +334,33 @@ def _row_to(cls, row):
     data = dict(row)
     data["ctag"] = str(data["ctag"])
     return cls(**data)
+
+
+def _split_acquired(row) -> TaskAcquiredSlice:
+    """Splits a `SQL_TASK_SLICE_ACQUIRE` record into its slice columns and its `t_`-prefixed task columns"""
+    task, slc = {}, {}
+    for k, v in row.items():
+        if k.startswith(_ACQ_TASK_PREFIX):
+            task[k[len(_ACQ_TASK_PREFIX):]] = v
+        else:
+            slc[k] = v
+    return TaskAcquiredSlice(task=_row_to(TaskDetailedInfo, task), slice=_row_to(TaskSliceDetailedInfo, slc))
+
+
+def _is_transient_db_error(err: Exception) -> bool:
+    """
+    True for DB errors which may heal by retrying the same statement: connection loss/failure (08xxx), server
+    shutdown/switchover (57P01 admin, 57P02 crash, 57P03 cannot connect now), too many connections (53300) and
+    network/connect timeouts (OSError incl. TimeoutError). Bad data, constraint violations, closed pool etc. are not transient
+    """
+    return isinstance(err, (
+        asyncpg.exceptions.PostgresConnectionError,
+        asyncpg.exceptions.AdminShutdownError,
+        asyncpg.exceptions.CrashShutdownError,
+        asyncpg.exceptions.CannotConnectNowError,
+        asyncpg.exceptions.TooManyConnectionsError,
+        OSError,
+    ))
 
 
 @contextmanager
@@ -424,6 +521,13 @@ class PgSGAMemory(SGAMemory):
         self._tid_grace            = timedelta(seconds=max(0.0, config.as_float('tid_expiry_grace_sec') or 60.0))
         self._tid_statement_ms     = max(100, config.as_int('tid_statement_timeout_ms') or 10000)
         self._tid_cursor           = 0  # keyset cursor, instance-local state only
+        # Acquire spread (see SQL_TASK_SLICE_ACQUIRE): window of best-priority tasks workers rotate over, 1 = off.
+        # The rotation counter is phase-shifted by the process instance id so that processes do not move in lockstep
+        self._task_acquire_spread  = min(TASK_ACQUIRE_SPREAD_MAX, max(1, config.as_int('task_acquire_spread') or TASK_ACQUIRE_SPREAD_DFLT))
+        self._task_acquire_skip    = int(chassis.instance_id, 16) % self._task_acquire_spread
+        # Total time budget of retrying a slice release on transient DB errors (failover etc.), 0 = no retries
+        budget = config.as_float('acquired_task_release_budget')
+        self._release_budget_sec   = min(RELEASE_BUDGET_MAX_SEC, max(0.0, RELEASE_BUDGET_DFLT_SEC if budget is None else budget))
 
     @override
     async def __aenter__(self) -> IAsyncDaemonControl:
@@ -912,13 +1016,19 @@ class PgSGAMemory(SGAMemory):
                        f"with {len(slice_stmts)} slice(s)")
         return TaskHandle(g_task=g_task, ctag=ctag)
 
+    def _next_acquire_skip(self) -> int:
+        """Returns the acquire spread skip for this call and advances the per-process rotation 0..spread-1"""
+        skip = self._task_acquire_skip
+        self._task_acquire_skip = (skip + 1) % self._task_acquire_spread
+        return skip
+
     @override
     async def task_slice_acquire(self, app: str, component: str) -> TaskAcquiredSlice | None:
         """
         Acquires one pending slice for app:component per memory.tasks.prd.md §7.1 (non-blocking, `FOR UPDATE SKIP LOCKED`),
         setting it into status 100 and incrementing its `run_count`. Returns None if there is nothing to do
-        or the system can not acquire now. The slice and its task details are read in the same transaction,
-        so a failure rolls the acquire back instead of leaving an orphaned in-flight slice
+        or the system can not acquire now. One statement (one round trip) both acquires the slice and returns its task
+        details, so a failure rolls the acquire back instead of leaving an orphaned in-flight slice
         """
         if not self.is_daemon_active or self._pgc is None:
             return None
@@ -927,23 +1037,12 @@ class PgSGAMemory(SGAMemory):
         host = self.chassis.host[:sz.HOST_MAX_LEN]
         with _db_guard("task_slice_acquire"):
             async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
-                async with conn.transaction():
-                    srow = await conn.fetchrow(*bind(
-                        SQL_TASK_SLICE_ACQUIRE, app=app, cmp=component, now=now, host=host,
-                        bo_base=self._slice_backoff_base_sec, bo_cap=self._slice_backoff_cap_sec))
-                    if srow is None:
-                        return None
+                row = await conn.fetchrow(*bind(
+                    SQL_TASK_SLICE_ACQUIRE, app=app, cmp=component, now=now, host=host,
+                    bo_base=self._slice_backoff_base_sec, bo_cap=self._slice_backoff_cap_sec,
+                    spread=self._task_acquire_spread, skip=self._next_acquire_skip()))
 
-                    trow = await conn.fetchrow(*bind(SQL_TASK_INFO_DETAILED, gdid=srow["g_task"]))
-                    if trow is None:  # can not happen: FK protects the task row, but never hand out a slice without its task
-                        raise AzosError(
-                            message=f"Task {srow['g_task']} of acquired slice {srow['gdid']} not found",
-                            topic="sgamemory",
-                            frm=f"task_slice_acquire(app=`{app}`, component=`{component}`)",
-                            src=500,
-                        )
-
-        return TaskAcquiredSlice(task=_row_to(TaskDetailedInfo, trow), slice=_row_to(TaskSliceDetailedInfo, srow))
+        return _split_acquired(row) if row is not None else None
 
     @override
     async def task_slice_release_failed(self, acquired: TaskAcquiredSlice, message: str, error: Exception) -> None:
@@ -974,15 +1073,36 @@ class PgSGAMemory(SGAMemory):
         await self._task_slice_release(SQL_TASK_SLICE_RELEASE_SUCCESS, acquired, message, result)
 
     async def _task_slice_release(self, sql: str, acquired: TaskAcquiredSlice, message: str, result: dict | None) -> None:
-        """Executes a guarded slice release statement, logging the outcome"""
-        assert self._pgc is not None
+        """
+        Executes a guarded slice release statement, logging the outcome.
+        Transient DB errors (connection loss, failover/switchover, server shutdown, too many connections) are retried with
+        additive back-off (`RELEASE_RETRY_DELAYS_SEC` + jitter) within `acquired_task_release_budget` seconds, then the last
+        error leaks. Retrying is idempotent: the release guard (status 100 AND run_count) turns a retry of an attempt which
+        did commit (response lost) or which is no longer current into a no-op (logged as stale release)
+        """
+        pgc = self._pgc
+        assert pgc is not None
         slc = acquired.slice
+        stmt = bind(
+            sql, g_slice=slc.gdid, g_task=slc.g_task, run_count=slc.run_count,
+            now=Ambient.utc_now(), host=self.chassis.host[:sz.HOST_MAX_LEN],  # `now` = completion time, kept across retries
+            msg=message[:sz.TASK_STATUS_MSG_MAX_LEN] if message else None, result=result)
+
+        status = None
+        started = monotonic()
         with _db_guard("_task_slice_release"):
-            async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
-                status = await conn.fetchval(*bind(
-                    sql, g_slice=slc.gdid, g_task=slc.g_task, run_count=slc.run_count,
-                    now=Ambient.utc_now(), host=self.chassis.host[:sz.HOST_MAX_LEN],
-                    msg=message[:sz.TASK_STATUS_MSG_MAX_LEN] if message else None, result=result))
+            for attempt in count():
+                try:
+                    async with pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
+                        status = await conn.fetchval(*stmt)
+                    break
+                except Exception as err:
+                    if not _is_transient_db_error(err): raise
+                    delay = RELEASE_RETRY_DELAYS_SEC[min(attempt, len(RELEASE_RETRY_DELAYS_SEC) - 1)] + uniform(0, RELEASE_RETRY_JITTER_SEC)
+                    if monotonic() - started + delay > self._release_budget_sec: raise
+                    self._log.warning(f"Release of slice {slc.gdid} run #{slc.run_count} of task {slc.g_task} ctag={slc.ctag} "
+                                      f"failed (attempt {attempt + 1}), retrying in {delay:.1f} s: {err.__class__.__name__}: {err}")
+                    await asyncio.sleep(delay)
 
         if status is None:
             self._log.warning(f"Dropped stale release of slice {slc.gdid} run #{slc.run_count} of task {slc.g_task} "

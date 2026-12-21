@@ -40,7 +40,7 @@ storage-agnostic so we could implement task memory in a polyglot style in future
 - Purging/retention of terminal tasks and slices.
 - Admin UX for kill / manual stop / slice reset (only their *interaction* with the TID is specified).
 - Returning a task result (a task has none by design).
-- New columns or DDL changes beyond the two partial indexes of §6.2 / §5.3 (`idx_task_active`, `idx_taskslice_queue`). `memory.pg.sql` states DBAs must not alter it.
+- New columns or DDL changes beyond the partial indexes of §6.2 / §5.3 / §7.1 (`idx_task_active`, `idx_task_runq`, `idx_taskslice_pending`, `idx_taskslice_inflight`). `memory.pg.sql` states DBAs must not alter it.
 
 ---
 
@@ -336,10 +336,13 @@ Decisions on *transient* facts (`C`, `X`, `R` counts alone) only produce **no-op
 - Only pick slices whose task has `status IN (100, 120)` **and** `now < ed_utc` (i.e. **0 is not acquirable**; the TID gates start).
 - Pick slices with `status = 0`, or `status = 120 AND now >= status_utc + backoff(run_count)`.
 - Match `task.app = :app AND task.cmp = :cmp`; order by `task.nice` (then `task.sd_utc`, `slice.seq`).
+  Spread: so that workers do not all converge on the same task, each call takes the first `task_acquire_spread` tasks having eligible work,
+  keeps those of the best (lowest) `nice` only (never jumps a priority level), and picks the `(skip mod count)`-th of them, where `skip`
+  rotates `0..spread-1` per call, phase-shifted by the process instance id. `task_acquire_spread = 1` is strict order.
 - Lock with `FOR UPDATE OF slice SKIP LOCKED`; set `status = 100, run_count = run_count + 1, start_utc = now, start_host, status_utc = now, status_host`.
 
 **Status values are SQL literals, never parameters.** Slice candidates are found via the partial index
-`idx_taskslice_queue ("status", "status_utc") WHERE "status" IN (0, 100, 120)` (see `memory.pg.sql`). Postgres uses a partial index
+`idx_taskslice_pending ("g_task", "seq") WHERE "status" IN (0, 120)` and running tasks via `idx_task_runq` (see `memory.pg.sql`). Postgres uses a partial index
 only when the planner can *prove* the query predicate implies the index predicate. A literal such as `s."status" IN (0, 120)`
 (or an f-string constant like `{sz.SLICE_STATUS_RETRYING}`) is provable; a bound parameter (`s."status" = ANY($statuses)`) is not,
 because asyncpg prepared statements may run with a generic plan built before parameter values are known, which silently degrades
@@ -383,6 +386,7 @@ Both are SGA API methods taking a `TaskHandle` (`g_task`); neither is ever issue
 | `tid.expiry_grace_sec` | 60 | `grace` of R-RUN-4 |
 | `slice.backoff_base_sec` / `slice.backoff_cap_sec` | 5 / 300 | back-off (§5.2) |
 | `tid.statement_timeout_ms` | 10000 | session timeouts |
+| `task_acquire_spread` | 4 | acquire spread window over best-priority tasks (§7.1), `1..16`, `1` = off |
 
 ---
 
@@ -433,7 +437,7 @@ Both are SGA API methods taking a `TaskHandle` (`g_task`); neither is ever issue
 | D3 | TID gates `0 → 100`; acquire requires task `100/120`. | Gives `sd_utc`/antecedent/stale logic one owner. Cost: start latency ≤ one cycle. |
 | D4 | Unusable antecedent ⇒ **600 STALE** (not 500). | The task itself never ran; matches "deleted antecedent ⇒ stale". |
 | D5 | Running task past `ed_utc` ⇒ 600 only if nothing in flight and no permanent failures; else wait / manual. | Keeps manual-mode contract; avoids killing live work. |
-| D6 | Keyset paging by `gdid` over partial index `idx_task_active`; slice queue via partial `idx_taskslice_queue (status, status_utc)`. | Avoids starvation and full scans of terminal history. |
+| D6 | Keyset paging by `gdid` over partial index `idx_task_active`; acquire via partial `idx_task_runq` + `idx_taskslice_pending (g_task, seq)` (single statement: top task with eligible work, then its lowest-seq slice, no backlog sort); reaper via partial `idx_taskslice_inflight (start_utc)`. | Avoids starvation and full scans of terminal history. |
 | D7 | Zero slices ⇒ **400** by TID. | An empty task would otherwise vacuously "succeed". |
 | D8 | `ed_utc` = "do not start after"; never a deadline for in-flight work (was Q1). | Task not started by `ed_utc` becomes `600`. |
 | D9 | No cascade of task terminal status to slices; unstarted slices stay `0` (was Q3). | They never ran; the history stays truthful. |
