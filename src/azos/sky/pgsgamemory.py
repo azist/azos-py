@@ -35,11 +35,25 @@ from azos.sky.sgamemory import (
 # Name of the PgConnector pool used for SGA memory operations
 SGA_MEMORY_POOL_NAME = "sga-memory"
 
-# Inserts a new mutex record. Fails with a unique violation if [ns, key] already exists.
-SQL_MUTEX_SET = '''INSERT INTO tbl_mutex
-("gdid", "owner_app", "owner_cmp", "set_host", "set_utc", "set_actor","set_origin", "end_utc", "description", "ns", "key", "value")
-VALUES
-($gdid, $owner_app, $owner_cmp, $set_host, $set_utc, $set_actor, $set_origin, $end_utc, $description, $ns, $key, $value)'''
+# Sets a mutex in ONE statement: drops an EXPIRED holder of the same [ns, key] (if any), then inserts the new mutex
+# with a new gdid. A mutex is only ever inserted or deleted, never updated. Fails with a unique violation if a live
+# (not expired) mutex holds [ns, key]. `$set_utc` (= now) is the expiry cut-off.
+# The WHERE on `dropped` makes the INSERT read the DELETE CTE, which forces the DELETE to finish first (an
+# unreferenced data-modifying CTE runs AFTER the main query); the unique check ignores the row deleted by this
+# same transaction. Racing setters of one expired key: the DELETE row lock serializes them, exactly one INSERT wins.
+# A late `mutex_release` of the expired holder deletes by its old gdid and can not remove the new mutex.
+# INSERT ... SELECT (not VALUES, which can not have WHERE) with explicit casts, so parameter types do not depend on inference
+SQL_MUTEX_SET = '''WITH dropped AS (
+  DELETE FROM tbl_mutex
+  WHERE ("ns" = $ns) AND ("key" = $key) AND ("end_utc" < $set_utc)
+  RETURNING 1
+)
+INSERT INTO tbl_mutex
+("gdid", "owner_app", "owner_cmp", "set_host", "set_utc", "set_actor", "set_origin", "end_utc", "description", "ns", "key", "value")
+SELECT
+  $gdid::bigint, $owner_app::varchar, $owner_cmp::varchar, $set_host::varchar, $set_utc::timestamp, $set_actor::varchar,
+  $set_origin::bigint, $end_utc::timestamp, $description::varchar, $ns::varchar, $key::varchar, $value::varchar
+WHERE (SELECT count(*) FROM dropped) >= 0'''
 
 # Selects mutex records as `MutexInfo` fields; the caller appends WHERE/ORDER/LIMIT clauses.
 SQL_MUTEX_LIST = '''SELECT "gdid", "owner_app", "owner_cmp", "set_host", "set_utc", "set_actor", "set_origin",
