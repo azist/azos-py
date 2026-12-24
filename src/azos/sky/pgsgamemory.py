@@ -412,7 +412,7 @@ WITH cand AS (
   FROM
     tbl_taskslice s JOIN tbl_task t ON t."gdid" = s."g_task"
   WHERE
-    s."status" = {sz.SLICE_STATUS_RUNNING} AND s."start_utc" < $now - t."slice_timeout_sec" * interval '1 second'
+    s."status" = {sz.SLICE_STATUS_RUNNING} AND s."start_utc" < $now::timestamp - t."slice_timeout_sec" * interval '1 second'
   ORDER BY
     s."gdid"
   LIMIT $batch

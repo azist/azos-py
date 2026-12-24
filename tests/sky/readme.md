@@ -53,3 +53,29 @@ uv run pytest tests/sky/pgsgamemory_mutex_tests.py -v -s --tb=long -l
 ```
 
 If everything shows SKIPPED, `AZ_SGA_PG_TEST_DSN` is not set in that shell. Run `echo $AZ_SGA_PG_TEST_DSN` to check.
+
+
+## Task Tests
+
+Task tests are split by area. None of them sleep: the harness `clock_shift(seconds)` moves the SGA clock
+past start dates, back-offs and slice timeouts, and tests run the TID cycle directly (`self.tid(mem)`).
+
+| File | DB | Covers |
+|---|---|---|
+| `pgsgamemory_task_eval_tests.py` | no | TID rule evaluator `evaluate_task`: PRD §4.4 truth table, time boundaries, antecedent matrix, properties |
+| `pgsgamemory_task_unit_tests.py` | no | transient error classification, acquire record split, config clamping, spread rotation, release retry loop |
+| `pgsgamemory_task_crud_tests.py` | yes | create, info, list, slice list/info, kill, bad request |
+| `pgsgamemory_task_acquire_tests.py` | yes | acquire gates, seq order, priority, spread, back-off, concurrent workers |
+| `pgsgamemory_task_release_tests.py` | yes | release success/failed, 120 vs 500, stale release guard, oversized result |
+| `pgsgamemory_task_tid_tests.py` | yes | TID end to end: start, antecedents, success/fail/manual/expiry, reaper, paging |
+
+```bash
+# all SGA memory tests (mutex + tasks)
+uv run pytest tests/sky -v -rA
+
+# only the tests which need no DB
+uv run pytest tests/sky/pgsgamemory_task_eval_tests.py tests/sky/pgsgamemory_task_unit_tests.py -v
+
+# one area, with details dumped to the console
+uv run pytest tests/sky/pgsgamemory_task_tid_tests.py -v -s -rA
+```

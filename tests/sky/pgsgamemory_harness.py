@@ -42,7 +42,9 @@ from azos.chassis import AppChassis
 from azos.db.pgconnector import PgConnector  # imports azos.chassis before azos.descriptor
 from azos.descriptor import Descriptor
 from azos.gdid8 import GDIDGenerator
+import azos.sky.constraints as sz
 from azos.sky.pgsgamemory import SGA_MEMORY_POOL_NAME, PgSGAMemory
+from azos.sky.sgamemory import TaskAcquiredSlice, TaskCreateArgs, TaskHandle
 
 
 # Environment variable holding the test database DSN (never commit credentials)
@@ -58,6 +60,10 @@ TEST_GDID_AUTHORITY = 251
 SGA_TABLES = ("tbl_taskslice", "tbl_task", "tbl_mutex", "tbl_slot")
 
 _LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1", "")
+
+# Default app:component which test tasks are created for and acquired by
+TEST_APP = "test-app"
+TEST_CMP = "test-cmp"
 
 
 def _dsn() -> str | None:
@@ -171,6 +177,76 @@ class PgSGAMemoryTestHarness:
     async def count(memory: PgSGAMemory, table: str, where: str = "true", *args) -> int:
         """Counts rows of `table` matching optional raw `where` (positional args)"""
         return await PgSGAMemoryTestHarness.fetchval(memory, f"SELECT count(*) FROM {table} WHERE {where}", *args)
+
+    #endregion
+
+
+    #region ### Task helpers ###
+
+    @staticmethod
+    def task_args(*, slices: int | list = 3, start_in: float = -1.0, duration: float = 3600.0, **overrides) -> TaskCreateArgs:
+        """
+        Builds valid `TaskCreateArgs` for `TEST_APP:TEST_CMP` with `slices` slices (a count, or a ready list of
+        `SliceCreateArgs`), starting `start_in` seconds from now (negative = already startable) and ending `duration`
+        seconds after the start. Any field can be overridden
+        """
+        if isinstance(slices, list):
+            overrides.setdefault("slices", slices)
+            slices = 0
+        sd = Ambient.utc_now() + timedelta(seconds=start_in)
+        data: dict[str, Any] = dict(
+            title="test task", app=TEST_APP, component=TEST_CMP, nice=0,
+            start_utc=sd, end_utc=sd + timedelta(seconds=duration),
+            mode=sz.TASK_MODE_AUTOFAIL, retry_limit=2, slice_timeout_sec=60,
+            g_antecedent=None, antecedent_success=True, principal_id=None, status_msg=None,
+            target_id="target-1", args={"a": 1}, create_component="test-creator",
+            slices=[TaskCreateArgs.SliceCreateArgs(title=f"slice {i}", args={"i": i}) for i in range(slices)],
+        )
+        data.update(overrides)
+        return TaskCreateArgs(**data)
+
+    @staticmethod
+    async def create_task(memory: PgSGAMemory, **kw) -> TaskHandle:
+        """Creates a task (status 0) from `task_args(**kw)`"""
+        h = await memory.task_create(PgSGAMemoryTestHarness.task_args(**kw))
+        assert h is not None
+        return h
+
+    @staticmethod
+    async def create_started(memory: PgSGAMemory, **kw) -> TaskHandle:
+        """Creates a task and runs one TID cycle so it is RUNNING (100) and its slices are acquirable"""
+        h = await PgSGAMemoryTestHarness.create_task(memory, **kw)
+        await memory.ensure_task_invariants()
+        assert await PgSGAMemoryTestHarness.task_status(memory, h.g_task) == sz.TASK_STATUS_RUNNING
+        return h
+
+    @staticmethod
+    async def tid(memory: PgSGAMemory, cycles: int = 1) -> None:
+        """Runs `cycles` TID cycles (reaper + one stamp page each)"""
+        for _ in range(cycles):
+            await memory.ensure_task_invariants()
+
+    @staticmethod
+    async def acquire(memory: PgSGAMemory, app: str = TEST_APP, cmp: str = TEST_CMP) -> TaskAcquiredSlice | None:
+        return await memory.task_slice_acquire(app, cmp)
+
+    @staticmethod
+    async def task_row(memory: PgSGAMemory, g_task: int):
+        return await PgSGAMemoryTestHarness.fetchrow(memory, 'SELECT * FROM tbl_task WHERE "gdid" = $1', g_task)
+
+    @staticmethod
+    async def task_status(memory: PgSGAMemory, g_task: int) -> int | None:
+        return await PgSGAMemoryTestHarness.fetchval(memory, 'SELECT "status" FROM tbl_task WHERE "gdid" = $1', g_task)
+
+    @staticmethod
+    async def slice_rows(memory: PgSGAMemory, g_task: int) -> list:
+        """All slice rows of the task in `seq` order"""
+        return await PgSGAMemoryTestHarness.fetch(memory,
+            'SELECT * FROM tbl_taskslice WHERE "g_task" = $1 ORDER BY "seq"', g_task)
+
+    @staticmethod
+    async def slice_row(memory: PgSGAMemory, g_slice: int):
+        return await PgSGAMemoryTestHarness.fetchrow(memory, 'SELECT * FROM tbl_taskslice WHERE "gdid" = $1', g_slice)
 
     #endregion
 
