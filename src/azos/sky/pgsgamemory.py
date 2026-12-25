@@ -472,7 +472,7 @@ WHERE
 # Lock-free read (no FOR UPDATE): tasks that do not change write nothing (no WAL); concurrent stamps are made safe
 # by the `status = $observed` guard of `SQL_TID_STAMP_TASK` (memory.tasks.prd.md §6.3).
 # No DB clock: `now` is evaluated in Python from `Ambient.utc_now()`.
-SQL_TID_TASK_PAGE = '''
+SQL_TID_TASK_PAGE = f'''
 SELECT
   t."gdid", t."ctag", t."status", t."mode", t."sd_utc", t."ed_utc",
   t."g_antecedent", t."antecedent_success", an."status" AS "ant_status",
@@ -483,16 +483,16 @@ FROM
       tbl_task an ON an."gdid" = t."g_antecedent"
 CROSS JOIN LATERAL (
   SELECT count(*) AS "n",
-         count(*) FILTER (WHERE "status" = 200) AS "s",
-         count(*) FILTER (WHERE "status" = 500) AS "f",
-         count(*) FILTER (WHERE "status" = 120) AS "r",
-         count(*) FILTER (WHERE "status" = 100) AS "x",
-         count(*) FILTER (WHERE "status" = 0)   AS "c",
-         coalesce(max("run_count"), 0)          AS "rc"
+         count(*) FILTER (WHERE "status" = {sz.SLICE_STATUS_SUCCEEDED}) AS "s",
+         count(*) FILTER (WHERE "status" = {sz.SLICE_STATUS_FAILED}) AS "f",
+         count(*) FILTER (WHERE "status" = {sz.SLICE_STATUS_RETRYING}) AS "r",
+         count(*) FILTER (WHERE "status" = {sz.SLICE_STATUS_RUNNING}) AS "x",
+         count(*) FILTER (WHERE "status" = {sz.SLICE_STATUS_CREATED}) AS "c",
+         coalesce(max("run_count"), 0) AS "rc"
   FROM tbl_taskslice WHERE "g_task" = t."gdid"
 ) ag
 WHERE
-  (t."gdid" > $cursor) AND (t."status" IN (0, 100, 120))
+  (t."gdid" > $cursor) AND (t."status" IN ({sz.TASK_STATUS_CREATED}, {sz.TASK_STATUS_RUNNING}, {sz.TASK_STATUS_RETRYING}))
 ORDER BY
   t."gdid"
 LIMIT $batch
@@ -657,7 +657,7 @@ class PgSGAMemory(SGAMemory):
                             gdid=gdid,
                             owner_app=args.owner_app,
                             owner_cmp=args.owner_cmp,
-                            set_host=self.chassis.host[:sz.ENTITY_ID_MAX_LEN],
+                            set_host=self.chassis.host[:sz.HOST_MAX_LEN],
                             set_utc=set_utc,
                             set_actor=Ambient.get_user().name[:sz.ENTITY_ID_MAX_LEN],
                             set_origin=self.chassis.origin,
@@ -767,7 +767,7 @@ class PgSGAMemory(SGAMemory):
                         gdid=gdid,
                         set_app=self.chassis.app[:sz.APP_NAME_MAX_LEN],
                         set_cmp=args.component,
-                        set_host=self.chassis.host[:sz.ENTITY_ID_MAX_LEN],
+                        set_host=self.chassis.host[:sz.HOST_MAX_LEN],
                         set_utc=set_utc,
                         set_actor=Ambient.get_user().name[:sz.ENTITY_ID_MAX_LEN],
                         set_origin=self.chassis.origin,
@@ -911,7 +911,7 @@ class PgSGAMemory(SGAMemory):
     async def _tid_reap_slices(self) -> int:
         """Phase 1: fails/retries one bounded batch of abandoned in-flight slices; returns the count reaped"""
         assert self._pgc is not None
-        host = self.chassis.host[:sz.ENTITY_ID_MAX_LEN]
+        host = self.chassis.host[:sz.HOST_MAX_LEN]
         now = Ambient.utc_now()
         async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
             async with conn.transaction():
@@ -928,7 +928,7 @@ class PgSGAMemory(SGAMemory):
         Returns the page size and the next cursor (a size below the batch size means the end of the key space).
         """
         assert self._pgc is not None
-        host = self.chassis.host[:sz.ENTITY_ID_MAX_LEN]
+        host = self.chassis.host[:sz.HOST_MAX_LEN]
         now = Ambient.utc_now()  # one `now` per batch: used both to evaluate and to stamp
         async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
             async with conn.transaction():
@@ -1269,10 +1269,3 @@ class PgSGAMemory(SGAMemory):
 
     #endregion
 
-    # Dima todo:
-    # 1. Check all SGAMemoryStructure for alignment of fields with DB, e.g. is "ctag" returned with handle
-    # 2. Check all methods Availability in SGAMemory first
-    # 3. Analyze state machine yet again, e.g. what happens if task is killed while slice is being processed, etc.
-    # 4. Do we need slice invariants (e.g. when max retry count is reached?)
-    # 5. Revise Task and task slice indexing - remove duplicate indexes
-    # 6. Implement methods above including invariants insurance
