@@ -6,12 +6,14 @@ Copyright (C) 2020 - 2026 Azist, MIT License
 """
 
 import secrets
+from contextlib import contextmanager
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 
 import azos.sky.constraints as sz
 from azos.db.filters import Filter
-from azos.exceptions import AzosError
+from azos.exceptions import AzosError, ValidolBatchError
 from azos.sky.pgsgamemory import PgSGAMemory
 from azos.sky.sgamemory import TaskCreateArgs, TaskDetailedInfo, TaskHandle, TaskInfo, TaskSliceDetailedInfo, TaskSliceHandle
 
@@ -79,6 +81,48 @@ class TestPgSGAMemoryTaskCrud(PgSGAMemoryTestHarness):
             assert e.value.src == 400
             assert await self.count(mem, "tbl_task") == 0 and await self.count(mem, "tbl_taskslice") == 0
         self.run(body)
+
+    @staticmethod
+    @contextmanager
+    def _validol_error(text: str):
+        """Expects a `ValidolBatchError` with an error whose message contains `text`"""
+        with pytest.raises(ValidolBatchError) as e:
+            yield
+        assert any(text in str(err) for err in e.value.errors), [str(err) for err in e.value.errors]
+
+
+    def test_create_utc_dates_validation_01(self):
+        """start_utc / end_utc must be UTC: naive and UTC-aware pass, a non-zero offset is rejected (no conversion)"""
+        est = timezone(timedelta(hours=-5))
+        t0 = datetime(2026, 1, 1, 9, 0)
+        self.task_args(start_utc=t0, end_utc=t0 + timedelta(hours=1))
+        self.task_args(start_utc=t0.replace(tzinfo=timezone.utc), end_utc=t0 + timedelta(hours=1))  # aware vs naive mix ok
+        with self._validol_error("must be UTC"):
+            self.task_args(start_utc=t0.replace(tzinfo=est), end_utc=t0 + timedelta(hours=1))
+        with self._validol_error("must be UTC"):
+            self.task_args(start_utc=t0, end_utc=(t0 + timedelta(hours=1)).replace(tzinfo=est))
+
+
+    def test_create_utc_dates_date_and_datetime_01(self):
+        """A plain date is 00:00:00 and mixes with datetimes, including in the end > start check"""
+        self.task_args(start_utc=datetime(2026, 1, 1, 9, 0), end_utc=date(2026, 1, 2))
+        self.task_args(start_utc=date(2026, 1, 1), end_utc=datetime(2026, 1, 1, 0, 0, 1, tzinfo=timezone.utc))
+        with self._validol_error("End date must greater than start date"):
+            self.task_args(start_utc=datetime(2026, 1, 1, 9, 0), end_utc=date(2026, 1, 1))  # end = 00:00 < 09:00
+        with self._validol_error("End date must greater than start date"):
+            self.task_args(start_utc=date(2026, 1, 1), end_utc=date(2026, 1, 1))
+
+
+    def test_create_utc_dates_stored_01(self):
+        """UTC-aware and plain date values are stored as naive UTC without any shift"""
+        async def body(mem: PgSGAMemory):
+            sd = datetime(2026, 1, 1, 9, 30, tzinfo=timezone.utc)
+            h = await self.create_task(mem, start_utc=sd, end_utc=date(2026, 1, 2))
+            row = await self.task_row(mem, h.g_task)
+            assert row["sd_utc"] == datetime(2026, 1, 1, 9, 30)
+            assert row["ed_utc"] == datetime(2026, 1, 2, 0, 0)
+        self.run(body)
+
 
     #endregion
 

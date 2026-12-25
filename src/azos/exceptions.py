@@ -9,6 +9,8 @@ from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
+from azos.utils import as_datetime
+
 
 class AzosError(Exception):
     """Exception thrown by Azos interop code
@@ -360,43 +362,97 @@ class Validol:
         return self
 
 
-    def is_date(self, attr: str, required: bool, min: date | None = None, max: date | None = None) -> "Validol":
-        """Validates that a field contains a date or datetime value.
+    def is_date(self, attr: str, required: bool,
+                min: date | datetime | None = None, max: date | datetime | None = None) -> "Validol":
+        """Validates that a field contains a date or datetime value within optional [min..max] bounds.
 
         When `required` is False and the value is None, validation passes.
-        When present, the value must be a `date` or `datetime` instance
-        and within [min..max] bounds. Comparison is done on the date portion only.
+        `date` and `datetime` are interchangeable for both the value and the bounds: a plain `date` is a
+        datetime at 00:00:00, and comparison is always by full date and time.
+        No time zone conversion is ever done: the value and each bound must be in the same time zone
+        (both naive, or both aware with the same UTC offset), otherwise a `ValidolError` is emitted.
+        A plain `date` has no zone, so it is taken in the time zone of the datetime it is compared with.
         """
         val = getattr(self._target, attr, None)
         schema = self._target.__class__.__name__
+        if not self._check_date_type(schema, attr, val, required): return self
+        return self._check_date_range(schema, attr, val, min, max)
 
+
+    def is_utc_date(self, attr: str, required: bool,
+                    min: date | datetime | None = None, max: date | datetime | None = None) -> "Validol":
+        """Validates that a field contains a UTC date or datetime value within optional [min..max] bounds.
+
+        Same as `is_date` (date/datetime interchangeable, a plain `date` = 00:00:00) but the value must be UTC:
+        a naive value is assumed to be UTC; an aware value must have a zero UTC offset, otherwise a `ValidolError`
+        is emitted (no conversion is done). Bounds are UTC too (naive = UTC); a bound with a non-zero offset is a bug
+        in the calling code and raises `ValueError`. Naive and UTC-aware values/bounds compare with each other.
+        """
+        for name, bound in (("min", min), ("max", max)):
+            if bound is not None and not Validol._is_utc(bound):
+                raise ValueError(f"Validol.is_utc_date('{attr}') {name} constraint must be UTC, got {bound!r}")
+
+        val = getattr(self._target, attr, None)
+        schema = self._target.__class__.__name__
+        if not self._check_date_type(schema, attr, val, required): return self
+
+        if not Validol._is_utc(val):
+            self.emit(ValidolError(schema=schema, field=attr,
+                message=f"Date field '{attr}' must be UTC (naive or UTC time zone), got UTC offset {val.utcoffset()}"))
+            return self
+
+        # all sides are UTC: dropping the (zero offset) zone converts nothing and makes naive/aware comparable
+        drop = lambda d: None if d is None else as_datetime(d).replace(tzinfo=None)
+        return self._check_date_range(schema, attr, drop(val), drop(min), drop(max), min_label=min, max_label=max)
+
+
+    @staticmethod
+    def _is_utc(d: date) -> bool:
+        """True for a plain date, a naive datetime (assumed UTC) or an aware datetime with zero UTC offset"""
+        if not isinstance(d, datetime) or d.tzinfo is None: return True
+        offset = d.utcoffset()
+        return offset is None or offset.total_seconds() == 0
+
+
+    def _check_date_type(self, schema: str, attr: str, val: Any, required: bool) -> bool:
+        """Emits an error unless `val` is a date/datetime (or None when not required); True = continue checking"""
         if val is None:
             if required:
                 self.emit(ValidolError(schema=schema, field=attr,
                     message=f"Date field '{attr}' is required"))
-            return self
+            return False
 
-        if not isinstance(val, (date, datetime)):
+        if not isinstance(val, date):  # datetime is a subclass of date
             self.emit(ValidolError(schema=schema, field=attr,
                 message=f"Field '{attr}' must contain a date or datetime value"))
-            return self
+            return False
 
-        # Normalize to date for comparison (datetime is subclass of date)
-        dval = val if isinstance(val, date) and not isinstance(val, datetime) else val.date() if isinstance(val, datetime) else val
+        return True
 
-        if min is not None:
-            min_date = min.date() if isinstance(min, datetime) else min
-            if dval < min_date:
+
+    def _check_date_range(self, schema: str, attr: str, val: date,
+                          min: date | None, max: date | None, *,
+                          min_label: Any = None, max_label: Any = None) -> "Validol":
+        """Checks `val` against the bounds by full date and time in the same time zone (see `is_date`)"""
+        for name, bound, label, sign in (("min", min, min_label, ">="), ("max", max, max_label, "<=")):
+            if bound is None: continue
+
+            v, b = as_datetime(val), as_datetime(bound)
+            # a plain date has no zone: take it in the zone of the other side (attaching a zone is not a conversion)
+            if not isinstance(bound, datetime): b = b.replace(tzinfo=v.tzinfo)
+            elif not isinstance(val, datetime): v = v.replace(tzinfo=b.tzinfo)
+
+            # same zone = both naive, or the same tzinfo (offsets may differ across DST), or the same UTC offset
+            same_zone = (v.tzinfo is None) == (b.tzinfo is None) and \
+                        (v.tzinfo is None or v.tzinfo == b.tzinfo or v.utcoffset() == b.utcoffset())
+            if not same_zone:
                 self.emit(ValidolError(schema=schema, field=attr,
-                    message=f"Date field '{attr}' must be >= {min_date}"))
+                    message=f"Date field '{attr}' and its {name} constraint must be in the same time zone"))
                 return self
 
-        if max is not None:
-            max_date = max.date() if isinstance(max, datetime) else max
-            if dval > max_date:
+            if not (v >= b if sign == ">=" else v <= b):
                 self.emit(ValidolError(schema=schema, field=attr,
-                    message=f"Date field '{attr}' must be <= {max_date}"))
+                    message=f"Date field '{attr}' must be {sign} {bound if label is None else label}"))
                 return self
 
         return self
-

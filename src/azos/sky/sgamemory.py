@@ -24,12 +24,13 @@ Copyright (C) 2020 - 2026 Azist, MIT License
 from abc import abstractmethod
 from asyncio import Event
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from random import uniform
 from typing import Awaitable, Callable, override
 
 from azos.db.filters import Filter
 from azos.exceptions import Validol
+from azos.utils import as_datetime, unzone
 from azos.apm.log import LogStrand, LOG_CHANNEL_ANL
 from azos.chassis import AppChassis, AppComponent
 from azos.daemons import AsyncDaemon
@@ -149,6 +150,15 @@ class TaskDetailedInfo(TaskInfo):
 
 
 
+def _utc_after(end: date, start: date) -> bool:
+    """
+    True if UTC `end` > `start` (date/datetime interchangeable, a plain date = 00:00:00; naive = UTC).
+    Also True when either is not a date: `is_utc_date` has already reported that, so this check does not pile on
+    """
+    if not isinstance(end, date) or not isinstance(start, date): return True
+    return unzone(as_datetime(end)) > unzone(as_datetime(start))
+
+
 @dataclass(frozen=True, slots=True)
 class TaskCreateArgs:
     """
@@ -256,9 +266,9 @@ class TaskCreateArgs:
           .is_str('app', True, 1, sz.APP_NAME_MAX_LEN) \
           .is_str('component', True, 1, sz.APP_COMPONENT_MAX_LEN) \
           .is_int('nice', True, sz.TASK_NICE_MIN, sz.TASK_NICE_MAX) \
-          .is_date('start_utc', True) \
-          .is_date('end_utc', True) \
-          .test('End date must greater than start date', lambda v: v.target.end_utc > v.target.start_utc) \
+          .is_utc_date('start_utc', True) \
+          .is_utc_date('end_utc', True) \
+          .test('End date must greater than start date', lambda v: _utc_after(v.target.end_utc, v.target.start_utc)) \
           .test('Mode must be 0 (autofail) or 100 (manual)', lambda v: v.target.mode in (0, 100)) \
           .is_int('retry_limit', True, 0, sz.TASK_SLICE_MAX_RETRIES) \
           .is_int('slice_timeout_sec', True, 1, sz.TASK_SLICE_TIMEOUT_MAX_SEC) \

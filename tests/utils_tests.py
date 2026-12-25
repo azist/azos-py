@@ -1,9 +1,10 @@
-from datetime import datetime, timezone, timedelta
+from datetime import date, datetime, timezone, timedelta
 
 import pytest
 
 from azos import utils
 from azos.utils import (
+    as_datetime, as_datetime_null,
     unzone, unzone_null,
     align_minutes, align_minutes_null,
     align_hour, align_hour_null,
@@ -20,6 +21,7 @@ EST = timezone(timedelta(hours=-5))
 
 # (non-null function, null-tolerant function) - all single-argument
 PAIRS = [
+    (as_datetime, as_datetime_null),
     (unzone, unzone_null),
     (align_hour, align_hour_null),
     (align_30min, align_30min_null),
@@ -63,11 +65,29 @@ def test_align_minutes_null():
 
 def test_every_function_has_null_variant():
     """Every public date function in utils has a _null twin covered here"""
-    public = {n for n in dir(utils) if callable(getattr(utils, n)) and not n.startswith("_") and n != "datetime" and n != "timedelta"}
+    public = {n for n in dir(utils) if callable(getattr(utils, n)) and not n.startswith("_") and n not in ("date", "datetime", "timedelta")}
     base = {n for n in public if not n.endswith("_null")}
     assert {n + "_null" for n in base} == public - base
     covered = {f.__name__ for f, _ in PAIRS} | {"align_minutes"}
     assert base == covered
+
+
+# ---- as_datetime ----
+
+def test_as_datetime_date_is_midnight():
+    """A plain date becomes a naive datetime at 00:00:00"""
+    r = as_datetime(date(2026, 12, 25))
+    assert type(r) is datetime and r == datetime(2026, 12, 25) and r.tzinfo is None
+
+
+def test_as_datetime_datetime_as_is():
+    """A datetime is returned as-is, keeping its time zone"""
+    dt = datetime(2026, 12, 25, 9, 30, tzinfo=EST)
+    assert as_datetime(dt) is dt
+
+
+def test_as_datetime_null_date():
+    assert as_datetime_null(date(2026, 1, 2)) == datetime(2026, 1, 2)
 
 
 # ---- unzone ----

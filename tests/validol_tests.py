@@ -1,10 +1,11 @@
 """
-Tests for Validol validation: is_int, is_float, is_decimal, is_bool, is_date
+Tests for Validol validation: is_int, is_float, is_decimal, is_bool, is_date, is_utc_date
 Copyright (C) 2023 Azist, MIT License
 """
 
 import pytest
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from decimal import Decimal
 
 from azos.exceptions import Validol, ValidolBatchError, ValidolError
@@ -382,6 +383,147 @@ class TestIsDate:
     def test_max_only(self):
         s = Stub(d=date(2024, 6, 1))
         Validol(s).is_date("d", required=True, max=date(2025, 1, 1)).throw()
+
+
+# ───────────────────── is_date: date == datetime at 00:00 ─────────────────────
+
+EST = timezone(timedelta(hours=-5))
+EST2 = timezone(timedelta(hours=-5), "EST-other-object")
+CET = timezone(timedelta(hours=1))
+NY = ZoneInfo("America/New_York")
+
+
+def _ok(validol: Validol) -> None:
+    validol.throw()
+
+
+def _fails(validol: Validol, text: str | None = None) -> None:
+    with pytest.raises(ValidolBatchError) as e:
+        validol.throw()
+    if text is not None:
+        assert text in str(e.value.errors[0]), str(e.value.errors[0])
+
+
+class TestIsDateInterchangeable:
+
+    def test_datetime_bound_time_counts_max(self):
+        """A datetime bound is compared with its time (was truncated to the date before)"""
+        _fails(Validol(Stub(t=datetime(2026, 12, 25, 23, 59))).is_date("t", True, max=datetime(2026, 12, 25, 9, 0)), "<=")
+        _ok(Validol(Stub(t=datetime(2026, 12, 25, 9, 0))).is_date("t", True, max=datetime(2026, 12, 25, 9, 0)))
+
+    def test_datetime_bound_time_counts_min(self):
+        _fails(Validol(Stub(t=datetime(2026, 12, 25, 8, 0))).is_date("t", True, min=datetime(2026, 12, 25, 9, 0)), ">=")
+        _ok(Validol(Stub(t=datetime(2026, 12, 25, 9, 0, 1))).is_date("t", True, min=datetime(2026, 12, 25, 9, 0)))
+
+    def test_date_bound_is_midnight(self):
+        """max=date(D) means up to D 00:00:00, so any later time on day D fails"""
+        _ok(Validol(Stub(t=datetime(2024, 12, 31, 0, 0))).is_date("t", True, max=date(2024, 12, 31)))
+        _fails(Validol(Stub(t=datetime(2024, 12, 31, 10, 0))).is_date("t", True, max=date(2024, 12, 31)), "<= 2024-12-31")
+        _fails(Validol(Stub(t=datetime(2023, 12, 31, 23, 59))).is_date("t", True, min=date(2024, 1, 1)))
+
+    def test_date_value_is_midnight(self):
+        """A plain date value is 00:00:00 against datetime bounds"""
+        _ok(Validol(Stub(d=date(2026, 12, 25))).is_date("d", True, max=datetime(2026, 12, 25, 0, 0)))
+        _fails(Validol(Stub(d=date(2026, 12, 25))).is_date("d", True, min=datetime(2026, 12, 25, 0, 0, 1)))
+        _ok(Validol(Stub(d=date(2026, 12, 25))).is_date("d", True, min=datetime(2026, 12, 24, 23, 59)))
+
+    def test_date_vs_date(self):
+        _ok(Validol(Stub(d=date(2026, 12, 25))).is_date("d", True, min=date(2026, 12, 25), max=date(2026, 12, 25)))
+        _fails(Validol(Stub(d=date(2026, 12, 26))).is_date("d", True, max=date(2026, 12, 25)))
+
+    def test_error_shows_bound_as_given(self):
+        _fails(Validol(Stub(t=datetime(2026, 12, 25, 10, 0))).is_date("t", True, max=datetime(2026, 12, 25, 9, 30)),
+               "<= 2026-12-25 09:30:00")
+
+
+class TestIsDateSameZone:
+
+    def test_both_naive_ok(self):
+        _ok(Validol(Stub(t=datetime(2026, 1, 1, 12))).is_date("t", True, min=datetime(2026, 1, 1)))
+
+    def test_same_offset_ok(self):
+        _ok(Validol(Stub(t=datetime(2026, 1, 1, 12, tzinfo=EST))).is_date("t", True, min=datetime(2026, 1, 1, tzinfo=EST)))
+
+    def test_same_offset_other_tz_object_ok(self):
+        """Same UTC offset from different tzinfo objects is the same zone"""
+        _ok(Validol(Stub(t=datetime(2026, 1, 1, 12, tzinfo=EST))).is_date("t", True, min=datetime(2026, 1, 1, tzinfo=EST2)))
+        _ok(Validol(Stub(t=datetime(2026, 1, 1, 12, tzinfo=NY))).is_date("t", True, min=datetime(2026, 1, 1, tzinfo=EST)))
+
+    def test_same_zone_across_dst_ok(self):
+        """One IANA zone is the same zone even when DST makes the offsets differ (-4 in July vs -5 in January)"""
+        _ok(Validol(Stub(t=datetime(2026, 7, 1, 12, tzinfo=NY))).is_date("t", True, min=datetime(2026, 1, 1, tzinfo=NY)))
+        _fails(Validol(Stub(t=datetime(2025, 7, 1, 12, tzinfo=NY))).is_date("t", True, min=datetime(2026, 1, 1, tzinfo=NY)), ">=")
+
+    def test_different_offset_fails(self):
+        """No conversion: different zones are an error even if the instants would compare fine"""
+        _fails(Validol(Stub(t=datetime(2026, 1, 1, 12, tzinfo=EST))).is_date("t", True, min=datetime(2026, 1, 1, tzinfo=CET)),
+               "same time zone")
+        _fails(Validol(Stub(t=datetime(2026, 1, 1, 12, tzinfo=EST))).is_date("t", True, min=datetime(2026, 1, 1, tzinfo=timezone.utc)),
+               "same time zone")
+
+    def test_naive_vs_aware_fails(self):
+        _fails(Validol(Stub(t=datetime(2026, 1, 1, 12))).is_date("t", True, max=datetime(2027, 1, 1, tzinfo=EST)), "same time zone")
+        _fails(Validol(Stub(t=datetime(2026, 1, 1, 12, tzinfo=EST))).is_date("t", True, max=datetime(2027, 1, 1)), "same time zone")
+
+    def test_date_bound_takes_value_zone(self):
+        """A plain date bound has no zone: it is taken as 00:00 in the zone of the aware value"""
+        _ok(Validol(Stub(t=datetime(2026, 1, 1, 0, 0, tzinfo=EST))).is_date("t", True, min=date(2026, 1, 1)))
+        _fails(Validol(Stub(t=datetime(2025, 12, 31, 23, 59, tzinfo=EST))).is_date("t", True, min=date(2026, 1, 1)), ">=")
+
+    def test_date_bound_takes_value_zone_on_dst_day(self):
+        """Taking the value's IANA zone for a date bound works on a DST switch day (offset at 00:00 differs from noon)"""
+        _ok(Validol(Stub(t=datetime(2026, 3, 8, 12, tzinfo=NY))).is_date("t", True, min=date(2026, 3, 8), max=date(2026, 3, 9)))
+
+    def test_date_value_takes_bound_zone(self):
+        _ok(Validol(Stub(d=date(2026, 1, 1))).is_date("d", True, min=datetime(2026, 1, 1, tzinfo=EST)))
+        _fails(Validol(Stub(d=date(2026, 1, 1))).is_date("d", True, min=datetime(2026, 1, 1, 0, 1, tzinfo=EST)), ">=")
+
+
+# ───────────────────────── is_utc_date ─────────────────────────
+
+class TestIsUtcDate:
+
+    def test_naive_is_utc(self):
+        _ok(Validol(Stub(t=datetime(2026, 1, 1, 12))).is_utc_date("t", True))
+
+    def test_utc_aware_ok(self):
+        _ok(Validol(Stub(t=datetime(2026, 1, 1, 12, tzinfo=timezone.utc))).is_utc_date("t", True))
+        _ok(Validol(Stub(t=datetime(2026, 1, 1, 12, tzinfo=ZoneInfo("UTC")))).is_utc_date("t", True))
+
+    def test_plain_date_ok(self):
+        _ok(Validol(Stub(d=date(2026, 1, 1))).is_utc_date("d", True))
+
+    def test_non_utc_value_fails(self):
+        _fails(Validol(Stub(t=datetime(2026, 1, 1, 12, tzinfo=EST))).is_utc_date("t", True), "must be UTC")
+        # Europe/London is UTC+0 in winter, so it IS UTC at that instant, but +1 in summer
+        _ok(Validol(Stub(t=datetime(2026, 1, 1, 12, tzinfo=ZoneInfo("Europe/London")))).is_utc_date("t", True))
+        _fails(Validol(Stub(t=datetime(2026, 7, 1, 12, tzinfo=ZoneInfo("Europe/London")))).is_utc_date("t", True), "must be UTC")
+
+    def test_required_and_type(self):
+        _fails(Validol(Stub(t=None)).is_utc_date("t", True), "required")
+        _ok(Validol(Stub(t=None)).is_utc_date("t", False))
+        _fails(Validol(Stub(t="2026-01-01")).is_utc_date("t", True), "date or datetime")
+
+    def test_naive_value_vs_utc_aware_bound(self):
+        """Naive (= UTC) and UTC-aware sides compare with each other, no 'same zone' error"""
+        _ok(Validol(Stub(t=datetime(2026, 1, 1, 12))).is_utc_date("t", True, min=datetime(2026, 1, 1, tzinfo=timezone.utc)))
+        _fails(Validol(Stub(t=datetime(2026, 1, 1, 12))).is_utc_date("t", True, max=datetime(2026, 1, 1, 11, tzinfo=timezone.utc)),
+               "<= 2026-01-01 11:00:00+00:00")
+
+    def test_utc_aware_value_vs_naive_bound(self):
+        _ok(Validol(Stub(t=datetime(2026, 1, 1, 12, tzinfo=timezone.utc))).is_utc_date("t", True, max=datetime(2026, 1, 1, 12)))
+        _fails(Validol(Stub(t=datetime(2026, 1, 1, 12, tzinfo=timezone.utc))).is_utc_date("t", True, max=datetime(2026, 1, 1, 11)))
+
+    def test_date_bounds_midnight_utc(self):
+        _ok(Validol(Stub(t=datetime(2026, 1, 1, 0, 0, tzinfo=timezone.utc))).is_utc_date("t", True, min=date(2026, 1, 1)))
+        _fails(Validol(Stub(t=datetime(2026, 1, 1, 0, 1))).is_utc_date("t", True, max=date(2026, 1, 1)), "<= 2026-01-01")
+
+    def test_non_utc_bound_is_value_error(self):
+        """A non-UTC bound is a bug in the calling code: ValueError (not a ValidolError), even when the value is absent"""
+        with pytest.raises(ValueError, match="min constraint must be UTC"):
+            Validol(Stub(t=datetime(2026, 1, 1))).is_utc_date("t", True, min=datetime(2026, 1, 1, tzinfo=EST))
+        with pytest.raises(ValueError, match="max constraint must be UTC"):
+            Validol(Stub(t=None)).is_utc_date("t", False, max=datetime(2026, 1, 1, tzinfo=CET))
 
 
 # ───────────────────────── Chaining ─────────────────────────
