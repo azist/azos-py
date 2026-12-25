@@ -82,7 +82,7 @@ past start dates, back-offs and slice timeouts, and tests run the TID cycle dire
 | `pgsgamemory_task_crud_tests.py` | yes | create, info, list, slice list/info, kill, bad request |
 | `pgsgamemory_task_acquire_tests.py` | yes | acquire gates, seq order, priority, spread, back-off, concurrent workers |
 | `pgsgamemory_task_release_tests.py` | yes | release success/failed, 120 vs 500, stale release guard, oversized result |
-| `pgsgamemory_task_tid_tests.py` | yes | TID end to end: start, antecedents, success/fail/manual/expiry, reaper, paging |
+| `pgsgamemory_task_tid_tests.py` | yes | TID end to end: start, antecedents, success/fail/manual/expiry, reaper, full sweep, sweep mutex, overlapping sweeps |
 
 ```bash
 # all SGA memory tests (mutex + slots + tasks)

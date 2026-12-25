@@ -1,15 +1,18 @@
 """
 Integration tests of the task invariant daemon (TID) `ensure_task_invariants` (memory.tasks.prd.md §4-§6):
 start gating, antecedents, success / autofail / manual / partial / expiry stamps, the abandoned slice reaper,
-no-op suppression and keyset paging without starvation. Time is moved with `clock_shift`, no sleeping
+no-op suppression, full sweep per run and the TID sweep mutex. Time is moved with `clock_shift`, no sleeping
 
 Copyright (C) 2020 - 2026 Azist, MIT License
 """
 
+import asyncio
+
 import pytest
 
 import azos.sky.constraints as sz
-from azos.sky.pgsgamemory import PgSGAMemory
+from azos.sky.pgsgamemory import TID_MUTEX_KEY, TID_MUTEX_NS, PgSGAMemory
+from azos.sky.sgamemory import MutexSetArgs
 
 from pgsgamemory_harness import PgSGAMemoryTestHarness
 
@@ -324,21 +327,175 @@ class TestPgSGAMemoryTaskTid(PgSGAMemoryTestHarness):
         self.run(body)
 
 
-    def test_paging_no_starvation_01(self):
+    def test_full_sweep_one_run_01(self):
         """
-        More permanently-waiting tasks than one page do not starve later ones: with batch size 2 and 5 waiting tasks
-        created first, a startable task created last starts within one full sweep (§11.5)
+        One TID run sweeps ALL live tasks page by page: with batch size 2, 5 permanently waiting tasks created first
+        do not delay a startable task created last, it starts in the same run (§6.1)
         """
         async def body(mem: PgSGAMemory):
             waiting = [await self.create_task(mem, start_in=3600) for _ in range(5)]
             last = await self.create_task(mem)
-            cycles = 0
-            while await self.task_status(mem, last.g_task) == 0:
-                await self.tid(mem)
-                cycles += 1
-                assert cycles <= 4, "the last task was never reached"
-            assert cycles == 3                              # pages: [w1 w2] [w3 w4] [w5 last]
+            await self.tid(mem)
+            assert await self.task_status(mem, last.g_task) == sz.TASK_STATUS_RUNNING
             assert all([await self.task_status(mem, w.g_task) == 0 for w in waiting])
         self.run(body, tid_batch_size=2)
+
+
+    def test_full_sweep_exact_pages_01(self):
+        """A live set that is an exact multiple of the batch size is fully swept (last page full, then an empty one)"""
+        async def body(mem: PgSGAMemory):
+            tasks = [await self.create_task(mem) for _ in range(4)]
+            await self.tid(mem)
+            assert [await self.task_status(mem, t.g_task) for t in tasks] == [sz.TASK_STATUS_RUNNING] * 4
+        self.run(body, tid_batch_size=2)
+
+
+    def test_reaper_full_sweep_one_run_01(self):
+        """The reaper also loops batches: 5 abandoned slices are all reaped in one run with batch size 2"""
+        async def body(mem: PgSGAMemory):
+            h = await self.create_started(mem, slices=5, slice_timeout_sec=30, retry_limit=3)
+            acquired = [await self.acquire(mem) for _ in range(5)]
+            assert all(a is not None for a in acquired)
+            with self.clock_shift(31):
+                await self.tid(mem)
+            rows = await self.slice_rows(mem, h.g_task)
+            assert [r["status"] for r in rows] == [sz.SLICE_STATUS_RETRYING] * 5
+            assert await self.task_status(mem, h.g_task) == sz.TASK_STATUS_RETRYING
+        self.run(body, tid_batch_size=2)
+
+    #endregion
+
+
+    #region sweep mutex (§6.3)
+
+    async def _tid_mutex_rows(self, mem: PgSGAMemory):
+        return await self.fetch(mem, 'SELECT * FROM tbl_mutex WHERE "ns" = $1 AND "key" = $2', TID_MUTEX_NS, TID_MUTEX_KEY)
+
+
+    def test_mutex_released_after_sweep_01(self):
+        """The sweep runs under the TID mutex and releases it right after; repeated runs each take it again"""
+        async def body(mem: PgSGAMemory):
+            seen = []
+            orig = mem._tid_sweep
+            async def spy():
+                seen.append(len(await self._tid_mutex_rows(mem)))
+                await orig()
+            mem._tid_sweep = spy  # type: ignore[method-assign]
+            h = await self.create_task(mem)
+            await self.tid(mem, cycles=3)
+            assert seen == [1, 1, 1]                       # held during every sweep
+            assert await self._tid_mutex_rows(mem) == []   # released after
+            assert await self.task_status(mem, h.g_task) == sz.TASK_STATUS_RUNNING
+        self.run(body)
+
+
+    def test_mutex_row_01(self):
+        """The TID mutex row identifies the sweeping process and uses the configured lease"""
+        async def body(mem: PgSGAMemory):
+            rows = []
+            orig = mem._tid_sweep
+            async def spy():
+                rows.extend(await self._tid_mutex_rows(mem))
+                await orig()
+            mem._tid_sweep = spy  # type: ignore[method-assign]
+            await self.tid(mem)
+            assert len(rows) == 1
+            r = rows[0]
+            assert r["owner_cmp"] == "sgamemory.tid" and r["description"] == "TID sweep"
+            assert r["value"] == f"{mem.chassis.host}/{mem.chassis.instance_id}"
+            assert 119 <= (r["end_utc"] - r["set_utc"]).total_seconds() <= 121
+        self.run(body, tid_lease_sec=120)
+
+
+    def test_mutex_held_by_other_skips_01(self):
+        """While another process holds the live TID mutex the run does nothing (no error) and the mutex is untouched"""
+        async def body(mem: PgSGAMemory):
+            other = await mem.mutex_set(MutexSetArgs(owner_app="other", owner_cmp="other", ns=TID_MUTEX_NS,
+                                                     key=TID_MUTEX_KEY, value="other", timeout=60, description="other"))
+            assert other is not None
+            h = await self.create_task(mem)
+            await self.tid(mem)
+            assert await self.task_status(mem, h.g_task) == 0
+            rows = await self._tid_mutex_rows(mem)
+            assert [r["gdid"] for r in rows] == [other.g_mutex]
+            assert await mem.mutex_release(other) is True
+            await self.tid(mem)
+            assert await self.task_status(mem, h.g_task) == sz.TASK_STATUS_RUNNING
+        self.run(body)
+
+
+    def test_mutex_of_crashed_holder_expires_01(self):
+        """A TID mutex left by a crashed holder blocks sweeps only until its timeout, then the next run takes over"""
+        async def body(mem: PgSGAMemory):
+            crashed = await mem.mutex_set(MutexSetArgs(owner_app="dead", owner_cmp="dead", ns=TID_MUTEX_NS,
+                                                       key=TID_MUTEX_KEY, value="dead", timeout=60, description="dead"))
+            assert crashed is not None
+            h = await self.create_task(mem)
+            with self.clock_shift(59):
+                await self.tid(mem)
+                assert await self.task_status(mem, h.g_task) == 0
+            with self.clock_shift(61):
+                await self.tid(mem)
+                assert await self.task_status(mem, h.g_task) == sz.TASK_STATUS_RUNNING
+            assert await self._tid_mutex_rows(mem) == []   # the dead one was dropped, ours released
+        self.run(body)
+
+
+    def test_mutex_released_on_error_01(self):
+        """A failing sweep leaks its error (to `_run_step`) and still releases the mutex"""
+        async def body(mem: PgSGAMemory):
+            async def boom():
+                raise RuntimeError("sweep failed")
+            mem._tid_sweep = boom  # type: ignore[method-assign]
+            with pytest.raises(RuntimeError, match="sweep failed"):
+                await self.tid(mem)
+            assert await self._tid_mutex_rows(mem) == []
+        self.run(body)
+
+
+    def test_lease_config_01(self):
+        """`tid_lease_sec` defaults to 60 and is clamped to 60..3600"""
+        for cfg, expect in (({}, 60.0), ({"tid_lease_sec": 10}, 60.0), ({"tid_lease_sec": 300}, 300.0),
+                            ({"tid_lease_sec": 99999}, 3600.0)):
+            async def body(mem: PgSGAMemory, expect=expect):
+                assert mem._tid_lease_sec == expect
+            self.run(body, **cfg)
+
+
+    def test_concurrent_runs_01(self):
+        """Concurrent runs in one process: at most one sweeps at a time, the rest skip; nothing errors"""
+        async def body(mem: PgSGAMemory):
+            tasks = [await self.create_task(mem) for _ in range(6)]
+            await asyncio.gather(*(self.tid(mem) for _ in range(4)))
+            await self.tid(mem)  # in case all overlapped runs skipped
+            assert [await self.task_status(mem, t.g_task) for t in tasks] == [sz.TASK_STATUS_RUNNING] * 6
+            assert await self._tid_mutex_rows(mem) == []
+        self.run(body)
+
+
+    def test_concurrent_sweeps_without_mutex_01(self):
+        """
+        Overlapping sweeps (e.g. TID mutex lost on failover) stay correct without task row locks: every task is
+        stamped exactly once per transition, the observed-status guard makes the loser a no-op (§6.3)
+        """
+        async def body(mem: PgSGAMemory):
+            started = [await self.create_task(mem) for _ in range(10)]
+            await asyncio.gather(*(mem._tid_sweep() for _ in range(4)))
+            assert [await self.task_status(mem, t.g_task) for t in started] == [sz.TASK_STATUS_RUNNING] * 10
+
+            # finish the slices of half of them and fail the other half, then race the sweeps again
+            for i, t in enumerate(started):
+                for _ in range(3):
+                    acq = await self.acquire(mem)
+                    assert acq is not None
+                    if acq.task.gdid in {x.g_task for x in started[:5]}:
+                        await mem.task_slice_release_success(acq, "ok", None)
+                    else:
+                        await mem.task_slice_release_failed(acq, "fail", RuntimeError("x"))
+            await asyncio.gather(*(mem._tid_sweep() for _ in range(4)))
+            statuses = [await self.task_status(mem, t.g_task) for t in started]
+            assert statuses[:5] == [sz.TASK_STATUS_SUCCEEDED] * 5
+            assert all(st in (sz.TASK_STATUS_RETRYING, sz.TASK_STATUS_FAILED) for st in statuses[5:])
+        self.run(body)
 
     #endregion

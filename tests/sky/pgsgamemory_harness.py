@@ -222,7 +222,7 @@ class PgSGAMemoryTestHarness:
 
     @staticmethod
     async def tid(memory: PgSGAMemory, cycles: int = 1) -> None:
-        """Runs `cycles` TID cycles (reaper + one stamp page each)"""
+        """Runs `cycles` TID runs (each: take the TID mutex, full sweep: reaper + all stamp pages, release)"""
         for _ in range(cycles):
             await memory.ensure_task_invariants()
 

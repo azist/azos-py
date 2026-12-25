@@ -130,6 +130,14 @@ TASK_ACQUIRE_SPREAD_MAX = 16
 # additive back-off: delays of the first attempts, then the last one repeats, each plus a random jitter of 0..JITTER
 RELEASE_BUDGET_DFLT_SEC = 100.0
 RELEASE_BUDGET_MAX_SEC = 600.0
+
+# TID sweep mutex: only the process holding [TID_MUTEX_NS, TID_MUTEX_KEY] runs a sweep; the mutex is released right after
+# the sweep, its timeout `tid_lease_sec` (config) only frees it when the holder crashes mid-sweep
+TID_MUTEX_NS = "sga"
+TID_MUTEX_KEY = "tid"
+TID_MUTEX_OWNER_CMP = "sgamemory.tid"
+TID_LEASE_MIN_SEC = 60.0
+TID_LEASE_MAX_SEC = 3600.0
 RELEASE_RETRY_DELAYS_SEC = (2.0, 4.0, 7.0)
 RELEASE_RETRY_JITTER_SEC = 0.3
 
@@ -438,11 +446,11 @@ WHERE
   (s."status" = {sz.SLICE_STATUS_RUNNING})
 '''
 
-# Phase 2: a page of non-terminal tasks (keyset by gdid - no starvation) with slice aggregates (lock-free read of slices)
+# Phase 2: a page of non-terminal tasks (keyset by gdid, served by `idx_task_active`) with slice aggregates
 # and antecedent status (NULL when there is no antecedent or it does not exist - told apart by g_antecedent).
-# Row-locks ONLY task rows with SKIP LOCKED. No DB clock: `now` is evaluated in Python from `Ambient.utc_now()`.
-# NO KEY UPDATE (not UPDATE): the stamp changes no key, and it does not conflict with FK `KEY SHARE` locks
-# taken on the task row by slice inserts/deletes (memory.tasks.prd.md §6.3 deadlock-freedom argument).
+# Lock-free read (no FOR UPDATE): tasks that do not change write nothing (no WAL); concurrent stamps are made safe
+# by the `status = $observed` guard of `SQL_TID_STAMP_TASK` (memory.tasks.prd.md §6.3).
+# No DB clock: `now` is evaluated in Python from `Ambient.utc_now()`.
 SQL_TID_TASK_PAGE = '''
 SELECT
   t."gdid", t."ctag", t."status", t."mode", t."sd_utc", t."ed_utc",
@@ -467,10 +475,10 @@ WHERE
 ORDER BY
   t."gdid"
 LIMIT $batch
-FOR NO KEY UPDATE OF t SKIP LOCKED
 '''
 
-# Stamps the task status. The `status = $observed` guard never overwrites concurrent kill/bad-request/other writers.
+# Stamps the task status. The `status = $observed` guard never overwrites concurrent kill/bad-request/other writers,
+# and of two sweeps stamping the same task only the first wins (task statuses only move forward, so no ABA).
 SQL_TID_STAMP_TASK = '''
 UPDATE tbl_task
 SET
@@ -540,7 +548,7 @@ class PgSGAMemory(SGAMemory):
         self._tid_batch_size       = min(1000, max(1, config.as_int('tid_batch_size') or 200))
         self._tid_grace            = timedelta(seconds=max(0.0, config.as_float('tid_expiry_grace_sec') or 60.0))
         self._tid_statement_ms     = max(100, config.as_int('tid_statement_timeout_ms') or 10000)
-        self._tid_cursor           = 0  # keyset cursor, instance-local state only
+        self._tid_lease_sec        = min(TID_LEASE_MAX_SEC, max(TID_LEASE_MIN_SEC, config.as_float('tid_lease_sec') or TID_LEASE_MIN_SEC))
         # Acquire spread (see SQL_TASK_SLICE_ACQUIRE): window of best-priority tasks workers rotate over, 1 = off.
         # The rotation counter is phase-shifted by the process instance id so that processes do not move in lockstep
         self._task_acquire_spread  = min(TASK_ACQUIRE_SPREAD_MAX, max(1, config.as_int('task_acquire_spread') or TASK_ACQUIRE_SPREAD_DFLT))
@@ -820,23 +828,58 @@ class PgSGAMemory(SGAMemory):
     @override
     async def ensure_task_invariants(self):
         """
-        TID: phase 1 reaps one batch of abandoned slices, phase 2 stamps one keyset page of task statuses from slice state.
-        Exactly one batch of each per call (no looping): the daemon loop is the loop and the keyset cursor carries over
-        between calls, so a full sweep takes ~ceil(live tasks / batch size) daemon cycles; latency is acceptable by design.
-        Uses only row locks with SKIP LOCKED (no mutexes) so any number of instances can run concurrently.
-        Errors leak to `_run_step`: an aborted cycle is safe as the TID keeps no state beyond the cursor and
-        every batch is its own transaction. See memory.tasks.prd.md §6.
+        TID: one full sweep (phase 1 reaps abandoned slices, phase 2 stamps task statuses from slice state) run by
+        at most one process at a time: the sweep runs under the SGA mutex [TID_MUTEX_NS, TID_MUTEX_KEY] which is released
+        right after. A process that finds the mutex taken (429) skips this cycle. The mutex timeout `tid_lease_sec` only
+        frees it when the holder crashes mid-sweep. Mutexes are advisory: should two sweeps ever overlap (e.g. a lost
+        mutex on failover) both stay correct as every stamp is guarded by the observed status. See memory.tasks.prd.md §6.
+        Errors leak to `_run_step`: an aborted sweep is safe as every batch is its own transaction.
         """
         if not self.is_daemon_active or self._pgc is None: return
 
+        try:
+            mutex = await self.mutex_set(MutexSetArgs(
+                owner_app=self.chassis.app[:sz.APP_NAME_MAX_LEN],
+                owner_cmp=TID_MUTEX_OWNER_CMP,
+                ns=TID_MUTEX_NS,
+                key=TID_MUTEX_KEY,
+                value=f"{self.chassis.host}/{self.chassis.instance_id}"[:sz.MUTEX_VALUE_MAX_LEN],
+                timeout=self._tid_lease_sec,
+                description="TID sweep"))
+        except AzosError as err:
+            if err.src == 429: return  # another process is sweeping now
+            raise
+
+        if mutex is None: return  # can not set mutexes now, e.g. shutting down
+
+        try:
+            await self._tid_sweep()
+        finally:
+            await self.mutex_release(mutex)
+
+    async def _tid_sweep(self) -> None:
+        """
+        One full TID sweep: phase 1 reaps abandoned slices batch by batch, then phase 2 stamps all live tasks
+        page by page (keyset by gdid from 0), each batch/page in its own short transaction. Stops early on shutdown
+        """
         started = perf_counter()
+
+        reaped = 0
+        while self.is_daemon_active:
+            got = await self._tid_reap_slices()
+            reaped += got
+            if got < self._tid_batch_size: break
+
+        examined, cursor = 0, 0
         stamped: dict[int, int] = {}
-        reaped = await self._tid_reap_slices()
-        examined = await self._tid_stamp_batch(stamped) if self.is_daemon_active else 0
+        while self.is_daemon_active:
+            got, cursor = await self._tid_stamp_page(cursor, stamped)
+            examined += got
+            if got < self._tid_batch_size: break
 
         elapsed_ms = (perf_counter() - started) * 1000
         if examined or reaped or stamped:
-            self._log.info(f"TID cycle: examined={examined} stamped={stamped} reaped={reaped} in {elapsed_ms:.2f} ms")
+            self._log.info(f"TID sweep: examined={examined} stamped={stamped} reaped={reaped} in {elapsed_ms:.2f} ms")
 
     async def _tid_reap_slices(self) -> int:
         """Phase 1: fails/retries one bounded batch of abandoned in-flight slices; returns the count reaped"""
@@ -852,10 +895,10 @@ class PgSGAMemory(SGAMemory):
             self._log.info(f"TID reaped abandoned slice {row['gdid']} of task {row['g_task']} -> {row['status']}")
         return len(rows)
 
-    async def _tid_stamp_batch(self, stamped: dict[int, int]) -> int:
+    async def _tid_stamp_page(self, cursor: int, stamped: dict[int, int]) -> tuple[int, int]:
         """
-        Phase 2: evaluates and stamps one page of tasks in one short transaction.
-        Returns the page size (a size below the batch size means the end of the key space, so the cursor wraps).
+        Phase 2: evaluates and stamps one page of tasks after `cursor` (gdid) in one short transaction.
+        Returns the page size and the next cursor (a size below the batch size means the end of the key space).
         """
         assert self._pgc is not None
         host = self.chassis.host[:sz.ENTITY_ID_MAX_LEN]
@@ -863,7 +906,7 @@ class PgSGAMemory(SGAMemory):
         async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
             async with conn.transaction():
                 await conn.execute(f"SET LOCAL statement_timeout = {int(self._tid_statement_ms)}")
-                rows = await conn.fetch(*bind(SQL_TID_TASK_PAGE, cursor=self._tid_cursor, batch=self._tid_batch_size))
+                rows = await conn.fetch(*bind(SQL_TID_TASK_PAGE, cursor=cursor, batch=self._tid_batch_size))
                 for row in rows:
                     verdict = evaluate_task(
                         status=row["status"], mode=row["mode"], now=now,
@@ -885,11 +928,7 @@ class PgSGAMemory(SGAMemory):
                         f"[{verdict.rule}] `{verdict.msg}` N={row['n']} S={row['s']} F={row['f']} "
                         f"R={row['r']} X={row['x']} C={row['c']}")
 
-        if len(rows) < self._tid_batch_size:
-            self._tid_cursor = 0
-        else:
-            self._tid_cursor = rows[-1]["gdid"]
-        return len(rows)
+        return len(rows), (rows[-1]["gdid"] if rows else cursor)
 
     @override
     async def task_list(self, filter: Filter) -> list[TaskInfo]:
