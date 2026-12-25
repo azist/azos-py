@@ -497,16 +497,23 @@ class RamSlotSetArgs:
 class RamSlotGetArgs:
     ns:  str  #pk
     key: str  #pk
+    gdid: int | None = None
+    """
+    Optional slot version check. None or 0 = any version (match by [ns, key] only); otherwise get/delete
+    only match the slot if its current gdid equals this value (every `ram_slot_set` writes a new gdid)
+    """
 
     def __post_init__(self):
         Validol(self) \
           .is_str('ns', True, 1, sz.NS_NAME_MAX_LEN) \
           .is_str('key', True, 1, sz.SLOT_KEY_MAX_LEN) \
+          .is_int('gdid', False, 0) \
           .throw()
 
 
 @dataclass(frozen=True, slots=True)
 class RamSlotData:
+    gdid: int   # Slot version: a new gdid is written by every `ram_slot_set`
     ns: str  #pk
     key:   str  #pk
     value: dict
@@ -761,10 +768,10 @@ class SGAMemory(AsyncDaemon):
 
     @abstractmethod
     async def ram_slot_get(self, args: RamSlotGetArgs) -> RamSlotData | None:
-        """Returns the RAM slot record or None if not found"""
+        """Returns the RAM slot record or None if not found (or `args.gdid` is non-zero and does not match)"""
 
     @abstractmethod
     async def ram_slot_delete(self, args: RamSlotGetArgs) -> bool:
-        """Deletes the RAM slot record. Returns True if deleted, False if not found"""
+        """Deletes the RAM slot record. Returns True if deleted, False if not found (or `args.gdid` is non-zero and does not match)"""
     #endregion
 

@@ -91,9 +91,11 @@ ON CONFLICT ("ns", "key") DO UPDATE SET
   "value"       = EXCLUDED."value"'''
 
 # Fetches a slot by [ns, key] returning the full record. Expired slots are treated as absent.
-SQL_SLOT_GET = '''SELECT "ns", "key", "value", "set_cmp", "description", "end_utc"
+# `$gdid` = 0 matches any version, otherwise only the slot with that exact gdid (version check)
+SQL_SLOT_GET = '''SELECT "gdid", "ns", "key", "value", "set_cmp", "description", "end_utc"
 FROM tbl_slot
-WHERE "ns" = $ns AND "key" = $key AND ("end_utc" IS NULL OR "end_utc" >= $now)'''
+WHERE "ns" = $ns AND "key" = $key AND ($gdid::bigint = 0 OR "gdid" = $gdid::bigint)
+  AND ("end_utc" IS NULL OR "end_utc" >= $now)'''
 
 # Selects slot records as `RamSlotInfo` fields; the caller appends WHERE/ORDER/LIMIT clauses.
 # The value itself is not returned, only its serialized size in bytes (`value_size`).
@@ -106,8 +108,11 @@ SLOT_LIST_ALLOWED_FIELDS = ["gdid", "set_app", "set_cmp", "ns", "key"]
 # Default `ORDER BY` clause of slot list used when `Filter.order` is absent
 SLOT_LIST_DEFAULT_ORDER = '"gdid"'
 
-# Deletes a slot by [ns, key]. Returns the deleted GDID or nothing if not found.
-SQL_SLOT_DELETE = 'DELETE FROM tbl_slot WHERE "ns" = $ns AND "key" = $key RETURNING "gdid"'
+# Deletes a slot by [ns, key] regardless of expiry. Returns the deleted GDID or nothing if not found.
+# `$gdid` = 0 matches any version, otherwise only the slot with that exact gdid (version check)
+SQL_SLOT_DELETE = '''DELETE FROM tbl_slot
+WHERE "ns" = $ns AND "key" = $key AND ($gdid::bigint = 0 OR "gdid" = $gdid::bigint)
+RETURNING "gdid"'''
 
 # Deletes all slots that reached past their EOL and returns the count of dropped rows.
 SQL_SLOT_DROP_EXPIRED = '''WITH deleted AS (DELETE FROM tbl_slot WHERE "end_utc" IS NOT NULL AND "end_utc" < $now RETURNING "gdid")
@@ -378,11 +383,12 @@ def _is_transient_db_error(err: Exception) -> bool:
 
 
 @contextmanager
-def _db_guard(frm: str):
+def _db_guard(frm: str, entity: str = "task"):
     """
-    Wraps raw asyncpg errors of task calls into `AzosError`: bad data -> 400, e.g. constraint/check violations such as
-    args over 256 KB (23xxx), data exceptions (22xxx), client-side argument encoding errors (e.g. int out of smallint range);
-    any other DB error -> 500. Not used by the TID which classifies raw errors via `_is_permanent_error`
+    Wraps raw asyncpg errors of task/slot calls into `AzosError`: bad data -> 400, e.g. constraint/check violations such as
+    task args over 256 KB or slot value over 1 MB (23xxx), data exceptions (22xxx), client-side argument encoding errors
+    (e.g. int out of smallint range); any other DB error -> 500. `entity` names the object in the error message.
+    Not used by the TID which classifies raw errors via `_is_permanent_error`
     """
     try:
         yield
@@ -391,7 +397,7 @@ def _db_guard(frm: str):
                                  asyncpg.exceptions.IntegrityConstraintViolationError,
                                  ValueError))  # client-side argument encoding error is an InterfaceError + ValueError
         raise AzosError(
-            message=f"{'Bad task data' if bad else 'Task DB error'}: {cause.__class__.__name__}: {cause}",
+            message=f"{f'Bad {entity} data' if bad else f'{entity.capitalize()} DB error'}: {cause.__class__.__name__}: {cause}",
             topic="sgamemory",
             frm=frm,
             src=400 if bad else 500,
@@ -719,26 +725,29 @@ class PgSGAMemory(SGAMemory):
 
         gdid = self._gdid.generate("sga::tbl_slot")
 
-        async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
-            await conn.execute(
-                *bind(
-                    SQL_SLOT_SET,
-                    gdid=gdid,
-                    set_app=self.chassis.app[:sz.APP_NAME_MAX_LEN],
-                    set_cmp=args.component,
-                    set_host=self.chassis.host[:sz.ENTITY_ID_MAX_LEN],
-                    set_utc=set_utc,
-                    set_actor=Ambient.get_user().name[:sz.ENTITY_ID_MAX_LEN],
-                    set_origin=self.chassis.origin,
-                    end_utc=end_utc,
-                    description=args.description,
-                    ns=args.ns,
-                    key=args.key,
-                    value=args.value,
-                ),
-            )
+        # The value size is bounded by the DB check `chk_slot_value_max_1mb`; `_db_guard` maps its violation to 400
+        with _db_guard("ram_slot_set", "slot"):
+            async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
+                await conn.execute(
+                    *bind(
+                        SQL_SLOT_SET,
+                        gdid=gdid,
+                        set_app=self.chassis.app[:sz.APP_NAME_MAX_LEN],
+                        set_cmp=args.component,
+                        set_host=self.chassis.host[:sz.ENTITY_ID_MAX_LEN],
+                        set_utc=set_utc,
+                        set_actor=Ambient.get_user().name[:sz.ENTITY_ID_MAX_LEN],
+                        set_origin=self.chassis.origin,
+                        end_utc=end_utc,
+                        description=args.description,
+                        ns=args.ns,
+                        key=args.key,
+                        value=args.value,
+                    ),
+                )
 
         return RamSlotData(
+            gdid=gdid,
             ns=args.ns,
             key=args.key,
             value=args.value,
@@ -751,14 +760,15 @@ class PgSGAMemory(SGAMemory):
     async def ram_slot_get(self, args: RamSlotGetArgs) -> RamSlotData | None:
         """
         Gets the RAM slot record by [ns, key]. Returns None if the slot does not exist
-        or has already expired.
+        or has already expired. When `args.gdid` is set (non-zero), also returns None if the slot
+        was replaced since (its current gdid differs).
         """
         if not self.is_daemon_active or self._pgc is None:
             return None
 
         now = Ambient.utc_now()
         async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
-            row = await conn.fetchrow(*bind(SQL_SLOT_GET, ns=args.ns, key=args.key, now=now))
+            row = await conn.fetchrow(*bind(SQL_SLOT_GET, ns=args.ns, key=args.key, gdid=args.gdid or 0, now=now))
 
         if row is None:
             return None
@@ -767,6 +777,7 @@ class PgSGAMemory(SGAMemory):
         timeout = (end_utc - now).total_seconds() if end_utc is not None else None
 
         return RamSlotData(
+            gdid=row["gdid"],
             ns=row["ns"],
             key=row["key"],
             value=row["value"],
@@ -778,13 +789,14 @@ class PgSGAMemory(SGAMemory):
     @override
     async def ram_slot_delete(self, args: RamSlotGetArgs) -> bool:
         """
-        Deletes the RAM slot record by [ns, key]. Returns True if deleted, False if not found.
+        Deletes the RAM slot record by [ns, key] regardless of expiry. Returns True if deleted, False if not found.
+        When `args.gdid` is set (non-zero), deletes only that exact version: a slot replaced since is kept (False).
         """
         if not self.is_daemon_active or self._pgc is None:
             return False
 
         async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
-            was = await conn.fetchval(*bind(SQL_SLOT_DELETE, ns=args.ns, key=args.key))
+            was = await conn.fetchval(*bind(SQL_SLOT_DELETE, ns=args.ns, key=args.key, gdid=args.gdid or 0))
 
         return was is not None
 
