@@ -475,6 +475,9 @@ The cycle period is the SGA daemon cycle (`jitter_s`), shared by all daemon step
 9. **Slice timeout** (§5.3): per-task `slice_timeout_sec` honored by the reaper (two tasks with different values); check constraint rejects `0` and `86400+1`.
 10. **Slice reset** (§7.6): 500 → 120 keeps `run_count`/`result`; the rerun succeeds the task, or fails to `500` at once; repeatable; past `ed_utc` ⇒ `600`;
     refused (False, no change) for AUTOFAIL, terminal task, slice not `500`, unknown/mismatched handle.
+11. **Generic plans** (§7.1): the hot SQL `PREPARE`d with `plan_cache_mode = force_generic_plan` and `enable_seqscan = off` uses its
+    partial index (acquire: `idx_task_runq` + `idx_taskslice_pending`, reaper: `idx_taskslice_inflight`, TID page: `idx_task_active`);
+    acquire never sorts the task backlog; a status bound as a parameter loses the partial index (self check).
 
 ---
 
