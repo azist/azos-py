@@ -78,10 +78,11 @@ past start dates, back-offs and slice timeouts, and tests run the TID cycle dire
 | File | DB | Covers |
 |---|---|---|
 | `pgsgamemory_task_eval_tests.py` | no | TID rule evaluator `evaluate_task`: PRD §4.4 truth table, time boundaries, antecedent matrix, properties |
-| `pgsgamemory_task_unit_tests.py` | no | transient error classification, acquire record split, config clamping, spread rotation, release retry loop |
+| `pgsgamemory_task_unit_tests.py` | no | transient error classification, acquire record split, config clamping, spread rotation, release retry loop, mutex/slot DB error wrapping |
 | `pgsgamemory_task_crud_tests.py` | yes | create, info, list, slice list/info, kill, bad request |
 | `pgsgamemory_task_acquire_tests.py` | yes | acquire gates, seq order, priority, spread, back-off, concurrent workers |
 | `pgsgamemory_task_release_tests.py` | yes | release success/failed, 120 vs 500, stale release guard, oversized result |
+| `pgsgamemory_task_reset_tests.py` | yes | admin slice rerun `task_slice_reset`: 500 -> 120 for MANUAL tasks, one more try, past end date -> 600, refusals |
 | `pgsgamemory_task_tid_tests.py` | yes | TID end to end: start, antecedents, success/fail/manual/expiry, reaper, full sweep, sweep mutex, overlapping sweeps |
 
 ```bash

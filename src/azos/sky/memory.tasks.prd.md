@@ -40,7 +40,7 @@ storage-agnostic so we could implement task memory in a polyglot style in future
 
 - Slice execution, scheduling fairness (`nice`) and the worker acquire algorithm beyond the contract in §7.
 - Purging/retention of terminal tasks and slices.
-- Admin UX for kill / manual stop / slice reset (only their *interaction* with the TID is specified).
+- Admin UX for kill / manual stop / slice reset (only the memory calls `task_kill` and `task_slice_reset` (§7.6) and their *interaction* with the TID are specified).
 - Returning a task result (a task has none by design).
 - New columns or DDL changes beyond the partial indexes of §6.2 / §5.3 / §7.1 (`idx_task_active`, `idx_task_runq`, `idx_taskslice_pending`, `idx_taskslice_inflight`). `memory.pg.sql` states DBAs must not alter it.
 
@@ -71,9 +71,9 @@ storage-agnostic so we could implement task memory in a polyglot style in future
 | 100 | RUNNING | in-flight | acquired by a worker |
 | 120 | RETRYING | waiting | failed, retries remain, waiting for back-off then re-acquire |
 | 200 | SUCCEEDED | **terminal** | |
-| 500 | FAILED | **terminal** | permanent: retries exhausted |
+| 500 | FAILED | **terminal** | permanent: retries exhausted. Sole exit: admin `task_slice_reset` of a MANUAL task (§7.6) |
 
-Slice `200` and `500` are **absorbing** (see §7.4). This property is what makes lock-free evaluation safe.
+Slice `200` and `500` are **absorbing** (see §7.4), except the admin reset of a MANUAL task's `500` (§7.6). This property is what makes lock-free evaluation safe.
 
 ### 2.3 Derived slice aggregates
 
@@ -192,6 +192,7 @@ Notes:
   `F` counts only *permanent* slice failures (retries exhausted, §2.2); a slice in `120` is **not** a failure yet.
 - **mode = 100 (manual)**: R-RUN-3 never applies. With `F > 0` the task can never reach 200, and per R-RUN-4 (`F = 0` clause) it also doesn't go stale:
   it stays in `120` until an admin stops it (`task_kill`, 550) — consistent with the DDL: *"will stay in running state until admin manually stops it or it succeeds"*.
+  Such tasks are **stuck by design** (no auto-expiry; the admin UI highlights them). The admin either reruns failed slices (`task_slice_reset`, §7.6) or kills the task.
 - **120 is sticky** (R-RUN-5): `RC > 1` stays true forever after the first re-execution, so the indicator is stable & deterministic and never flaps back to 100.
 - **`ed_utc` for a running task** gates only *new work* (§7.1). In-flight slices (`X > 0`) are allowed to finish; R-RUN-4 fires only when nothing is in flight.
   `grace` (config, default 60 s) absorbs the race between an acquire that began before `ed_utc` and the TID snapshot.
@@ -385,8 +386,9 @@ as historical evidence). Slice reaper (§5.3) **does** still process abandoned i
 cannot overwrite the newer attempt. 0 rows updated ⇒ log and drop.
 
 ### 7.4 Absorbing slice states
-Nothing in the memory layer moves a slice out of `200`/`500`. A future admin "reset slice" feature would necessarily also reset its task, and
-terminal task states stay absorbing for the TID (R-G1); such a feature must create a **new** task. (Out of scope; noted to protect the invariant.)
+Nothing in the memory layer moves a slice out of `200`, nor out of `500` except `task_slice_reset` (§7.6), which is limited to MANUAL
+tasks that are still running. Resetting a slice of a terminal task would need its task reset too, and terminal task states stay absorbing for
+the TID (R-G1); such a rerun must create a **new** task.
 
 ### 7.5 Task-level terminal calls: `task_set_bad_request` (400) and `task_kill` (550)
 Both are SGA API methods taking a `TaskHandle` (`g_task`); neither is ever issued by the TID.
@@ -400,6 +402,20 @@ Both are SGA API methods taking a `TaskHandle` (`g_task`); neither is ever issue
 - The TID does not write `status_data` (it stamps only `status`, `status_utc`, `status_host`, `status_msg`); the cause of a TID-stamped failure is in the slices' `result`.
 - Slices are **not** touched (§7.2): unstarted slices remain `0`; in-flight slices finish and write their own rows, which no longer affect the task.
 - Typical callers: a worker that finds that slice args / `app` / `cmp` can never work calls `task_set_bad_request` (400); an admin or system calls `task_kill` (550).
+
+### 7.6 Admin slice rerun: `task_slice_reset` (500 → 120, MANUAL tasks only)
+SGA API method taking a `TaskSliceHandle`; never issued by the TID. Lets an admin rerun a permanently failed slice of a stuck MANUAL task (§4.2).
+
+- One `UPDATE tbl_taskslice SET status = 120, status_utc = now, status_host, status_msg ... WHERE gdid = :g_slice AND g_task = :g_task AND status = 500`
+  joined to its task `AND mode = 100 AND status IN (100,120)`. 0 rows ⇒ returns `False`, nothing changes (unknown slice, not `500`, AUTOFAIL or terminal task).
+- `run_count` is **kept**: it is the release guard of an attempt (§7.3); lowering it would let a reaped-but-alive worker release a newer attempt with the
+  same `run_count`. As `run_count > retry_limit` already, the reset grants **exactly one** more execution: its failure is `500` at once (§5.1).
+  The admin may reset again, or kill the task (`task_kill`).
+- The slice is picked up after the normal retry back-off (§5.2, ≤ `slice_backoff_cap_sec`). `result` (the previous error) is kept until the next release.
+- **AUTOFAIL is refused**: its first `500` slice fails the task (R-RUN-3), even if the TID has not stamped it yet.
+- **Not refused past `ed_utc`**, but then too late: acquire hands out no new work (§7.1), so with `F = 0` and nothing in flight the TID stamps `600` (R-RUN-4).
+- **TID safety**: in MANUAL mode `F > 0` only blocks R-RUN-4; a sweep that read the slice before the reset just skips that stamp. No stamp can be
+  invalidated, because AUTOFAIL (where `F > 0` stamps `500`) is refused.
 
 ---
 
@@ -457,6 +473,8 @@ The cycle period is the SGA daemon cycle (`jitter_s`), shared by all daemon step
 8. **Task-level calls** (§7.5): `task_set_bad_request` / `task_kill` on each non-terminal status → 400/550; on terminal or unknown task → `False`, no change;
    race with the TID stamp (exactly one wins); `status_msg` truncation to 64 chars; error details land in `status_data` (and are subject to the 256 KB check); slices untouched.
 9. **Slice timeout** (§5.3): per-task `slice_timeout_sec` honored by the reaper (two tasks with different values); check constraint rejects `0` and `86400+1`.
+10. **Slice reset** (§7.6): 500 → 120 keeps `run_count`/`result`; the rerun succeeds the task, or fails to `500` at once; repeatable; past `ed_utc` ⇒ `600`;
+    refused (False, no change) for AUTOFAIL, terminal task, slice not `500`, unknown/mismatched handle.
 
 ---
 
@@ -481,5 +499,6 @@ The cycle period is the SGA daemon cycle (`jitter_s`), shared by all daemon step
 | D15 | Authorization of `task_kill` / `task_set_bad_request` callers (not modelled in the memory layer) will be protected by Azos permissions when we add them |
 | D16 | `Ambient.utc_now()` is the sole clock; the DB server clock is never used. No skew tolerance on the reaper. | `sd_utc`/`ed_utc` come from the creating host anyway; `Ambient` is controllable (own NTP) and mockable in tests; NTP skew (≤ 0.5 s) is negligible against `slice_timeout_sec` (120+ min expected) and `grace`. |
 | D17 | TID sweeps run under the advisory SGA mutex `[sga, tid]` (set → sweep → release in `finally`); task rows are read without locks. | Cuts cluster load to one sweeping process at a time and removes WAL for unchanged tasks; correctness rests on the observed-status guard, so a lost mutex (UNLOGGED table, failover) only costs a duplicate sweep. Alt: row locks with `SKIP LOCKED` in every process (old design) - N× reads and lock WAL on every live task each cycle. |
+| D18 | MANUAL tasks with a failed slice stay stuck (no auto-expiry); the admin reruns a slice via `task_slice_reset` (500 → 120, `run_count` kept = one more try, allowed past `ed_utc`) or kills the task. | User decision: stuck manual tasks are surfaced on the admin UI. Keeping `run_count` preserves the release guard (§7.3); a fresh retry budget would need DDL. |
 
 

@@ -735,6 +735,19 @@ class SGAMemory(AsyncDaemon):
         optional `data` is stored in the task `status_data`.
         Returns True if the task was changed, False if it does not exist or is already terminal.
         """
+
+    @abstractmethod
+    async def task_slice_reset(self, handle: TaskSliceHandle, message: str) -> bool:
+        """
+        Admin rerun of a permanently FAILED (500) slice of a MANUAL mode task which is still running (100/120): moves the
+        slice back to RETRYING (120) so it is acquired again after the normal retry back-off. `run_count` is kept (it is the
+        release guard of an attempt), so the reset grants exactly ONE more execution: if it fails again the slice is 500 at
+        once and the admin either resets it again or kills the task (`task_kill`). `message` is stored (truncated to
+        `TASK_STATUS_MSG_MAX_LEN`) as the slice status message; the previous slice `result` (error) is kept until the next release.
+        The reset is NOT refused past the task `end_utc`, but it is then too late: acquire hands out no new work past `end_utc`,
+        so with no failed slices left the TID stamps the task STALE (600).
+        Returns True if the slice was reset, False if it does not exist, is not 500, or its task is not a running manual task.
+        """
     #endregion
 
 

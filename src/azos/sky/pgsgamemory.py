@@ -375,6 +375,23 @@ RETURNING "gdid"
 SQL_TASK_SET_BAD_REQUEST = _sql_task_terminate(sz.TASK_STATUS_BAD_REQUEST)
 SQL_TASK_KILL = _sql_task_terminate(sz.TASK_STATUS_KILLED)
 
+# Admin rerun of a FAILED slice (memory.tasks.prd.md §7.6): 500 -> 120 only for a running (100/120) MANUAL task.
+# `run_count` is kept (release guard of §7.3), so the slice gets one more execution after the normal back-off
+SQL_TASK_SLICE_RESET = f'''
+UPDATE tbl_taskslice s SET
+  "status"      = {sz.SLICE_STATUS_RETRYING},
+  "status_utc"  = $now,
+  "status_host" = $host,
+  "status_msg"  = $msg
+FROM
+  tbl_task t
+WHERE
+  (s."gdid" = $g_slice) AND (s."g_task" = $g_task) AND (s."status" = {sz.SLICE_STATUS_FAILED}) AND
+  (t."gdid" = s."g_task") AND (t."mode" = {sz.TASK_MODE_MANUAL}) AND
+  (t."status" IN ({sz.TASK_STATUS_RUNNING}, {sz.TASK_STATUS_RETRYING}))
+RETURNING s."gdid"
+'''
+
 
 def _row_to(cls, row):
     """Builds a task/slice info dataclass from a DB record converting the `ctag` uuid into str"""
@@ -1246,6 +1263,28 @@ class PgSGAMemory(SGAMemory):
         (memory.tasks.prd.md §7.5). Returns True if changed, False if not found, already terminal, or the system can not write now
         """
         return await self._task_terminate(SQL_TASK_KILL, "kill", handle, message, data)
+
+    @override
+    async def task_slice_reset(self, handle: TaskSliceHandle, message: str) -> bool:
+        """
+        Moves a FAILED (500) slice of a running MANUAL task back to RETRYING (120): one more execution (see `SGAMemory`).
+        Not refused past the task `end_utc` (then the TID stamps the task 600 instead, as no new work is handed out)
+        """
+        if not self.is_daemon_active or self._pgc is None:
+            return False
+
+        with _db_guard("task_slice_reset"):
+            async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
+                was = await conn.fetchval(*bind(
+                    SQL_TASK_SLICE_RESET, g_slice=handle.g_slice, g_task=handle.g_task,
+                    now=Ambient.utc_now(), host=self.chassis.host[:sz.HOST_MAX_LEN],
+                    msg=message[:sz.TASK_STATUS_MSG_MAX_LEN] if message else None))
+
+        if was is None:
+            return False
+
+        self._log.info(f"Slice {handle.g_slice} of task {handle.g_task} ctag={handle.ctag} reset for rerun: `{message}`")
+        return True
 
     async def _task_terminate(self, sql: str, what: str, handle: TaskHandle, message: str, data: dict | None) -> bool:
         """Executes a guarded task-level terminal statement; slices are not touched"""
