@@ -372,6 +372,8 @@ only when the planner can *prove* the query predicate implies the index predicat
 because asyncpg prepared statements may run with a generic plan built before parameter values are known, which silently degrades
 to a full scan of `tbl_taskslice`. Bind only true variables (`$now`, `$app`, `$cmp`, `$batch`, ids). The same rule applies to task status
 predicates against `idx_task_active` (`WHERE "status" IN (0, 100, 120)`), and for consistency to release (§7.3) and all other task/slice SQL.
+*Exception:* the TID stamp (`SQL_TID_STAMP_TASK`) binds the new status and the observed-status guard (`"status" = $observed`) because
+both are computed per task at run time; the row is found by primary key (`gdid`), so no partial index is involved.
 
 ### 7.2 Task terminal ⇒ slices frozen
 Once a task is terminal (incl. 400/550) acquire never picks its slices (7.1). The TID does **not** cascade statuses to leftover slices (they remain `0/120/100`
@@ -422,8 +424,10 @@ The cycle period is the SGA daemon cycle (`jitter_s`), shared by all daemon step
 - `status_msg` catalog (≤ 64 chars, `TASK_STATUS_MSG_MAX_LEN`): `started`, `retries/failures`, `all slices ok`, `slice failed`,
   `expired before start`, `expired while running`, `antecedent missing`, `antecedent outcome`, `no slices`, `abandoned` (slice), `result too large` (slice). `400`/`550` messages are supplied by the caller of `task_set_bad_request` / `task_kill`.
 - Log every stamp (structured, see APM logging) at INFO with `ctag` as correlation, old→new status, rule id (`R-RUN-3`…), `N/S/F/R/X/C`.
-- Counters per cycle: tasks examined / stamped per target status / skipped-locked / cycle duration / slices reaped.
-- WARN if `skipped-locked` ratio is persistently high.
+- One INFO line per TID sweep: tasks examined / stamped per target status / slices reaped / sweep duration. (No skipped-locked
+  counter: the sweep takes no task row locks, §6.)
+- Acquire and a normal release are NOT logged by SGA memory: the slice executor (task execution daemon) logs slice outcomes
+  with `ctag` as rel. SGA memory logs only what the caller can not see: release retries (WARN) and a dropped stale release (WARN).
 
 ---
 

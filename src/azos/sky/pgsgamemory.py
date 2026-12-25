@@ -1195,7 +1195,7 @@ class PgSGAMemory(SGAMemory):
 
     async def _task_slice_release(self, sql: str, acquired: TaskAcquiredSlice, message: str, result: dict | None) -> None:
         """
-        Executes a guarded slice release statement, logging the outcome.
+        Executes a guarded slice release statement; logs only retries and a dropped stale release (see below).
         Transient DB errors (connection loss, failover/switchover, server shutdown, too many connections) are retried with
         additive back-off (`RELEASE_RETRY_DELAYS_SEC` + jitter) within `acquired_task_release_budget` seconds, then the last
         error leaks. Retrying is idempotent: the release guard (status 100 AND run_count) turns a retry of an attempt which
@@ -1225,11 +1225,11 @@ class PgSGAMemory(SGAMemory):
                                       f"failed (attempt {attempt + 1}), retrying in {delay:.1f} s: {err.__class__.__name__}: {err}")
                     await asyncio.sleep(delay)
 
+        # A normal release is not logged here (symmetric with acquire): the slice executor logs slice outcomes.
+        # Only storage events invisible to the caller are logged: retries above and a dropped stale release
         if status is None:
             self._log.warning(f"Dropped stale release of slice {slc.gdid} run #{slc.run_count} of task {slc.g_task} "
                               f"ctag={slc.ctag}: the attempt is no longer current")
-        else:
-            self._log.info(f"Released slice {slc.gdid} run #{slc.run_count} of task {slc.g_task} ctag={slc.ctag} -> {status}")
 
     @override
     async def task_set_bad_request(self, handle: TaskHandle, message: str, data: dict | None = None) -> bool:
