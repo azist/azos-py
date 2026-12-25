@@ -18,7 +18,9 @@ from azos.db.pgconnector import PgConnector  # imports azos.chassis before azos.
 from azos.descriptor import Descriptor
 from azos.exceptions import AzosError
 from azos.sky.pgsgamemory import PgSGAMemory, _is_transient_db_error, _split_acquired
-from azos.sky.sgamemory import TaskAcquiredSlice, TaskDetailedInfo, TaskSliceDetailedInfo
+from azos.daemons import DaemonStatus
+from azos.db.filters import Filter
+from azos.sky.sgamemory import MutexHandle, MutexSetArgs, RamSlotGetArgs, TaskAcquiredSlice, TaskDetailedInfo, TaskSliceDetailedInfo
 
 
 #region _is_transient_db_error
@@ -267,6 +269,14 @@ def test_release_default_budget_bounds_time_01(chassis, fake_clock):
     assert conn.calls == len(fake_clock["sleeps"]) + 1
 
 
+def test_release_budget_exhausted_oserror_01(chassis, fake_clock):
+    """A network OSError exhausting the budget leaks wrapped as AzosError 500 (not raw OSError)"""
+    conn, err = _release(chassis, [ConnectionResetError("reset")] * 10, acquired_task_release_budget=5)
+    assert isinstance(err, AzosError) and err.src == 500
+    assert isinstance(err.__cause__, ConnectionResetError)
+    assert conn.calls == 2
+
+
 def test_release_budget_zero_no_retry_01(chassis, fake_clock):
     conn, err = _release(chassis, [_lost(), 200], acquired_task_release_budget=0)
     assert isinstance(err, AzosError) and err.src == 500
@@ -291,5 +301,84 @@ def test_release_without_connector_is_noop_01(chassis):
     import asyncio
     mem = _mem(chassis)
     asyncio.run(mem.task_slice_release_success(_split_acquired(_acquired_row()), "ok", None))
+
+#endregion
+
+
+#region mutex/slot DB error wrapping (fake connection)
+
+class _FailConn:
+    """Every call raises `err`"""
+    def __init__(self, err: BaseException):
+        self.err = err
+
+    async def _fail(self, *args):
+        raise self.err
+
+    execute = fetch = fetchrow = fetchval = _fail
+
+
+class _FakeGdid:
+    def generate(self, name): return 1
+
+
+def _mem_failing(chassis, err: BaseException) -> PgSGAMemory:
+    mem = _mem(chassis)
+    mem._pgc = _FakePgc(_FailConn(err))  # type: ignore[assignment]
+    mem._gdid = _FakeGdid()              # type: ignore[assignment]
+    mem._daemon_status = DaemonStatus.RUNNING
+    return mem
+
+
+_MUTEX_ARGS = dict(owner_app="app", owner_cmp="cmp", ns="ns1", key="k1", value="v", timeout=10, description="d")
+
+_CALLS = {
+    "mutex_list":      lambda m: m.mutex_list(Filter()),
+    "mutex_set":       lambda m: m.mutex_set(MutexSetArgs(**_MUTEX_ARGS)),
+    "mutex_release":   lambda m: m.mutex_release(MutexHandle(g_mutex=1)),
+    "ram_slot_list":   lambda m: m.ram_slot_list(Filter()),
+    "ram_slot_get":    lambda m: m.ram_slot_get(RamSlotGetArgs(ns="ns1", key="k1")),
+    "ram_slot_delete": lambda m: m.ram_slot_delete(RamSlotGetArgs(ns="ns1", key="k1")),
+}
+
+
+@pytest.mark.parametrize("call", list(_CALLS))
+@pytest.mark.parametrize("err, src", [
+    (ConnectionResetError("reset"), 500),                       # raw OSError
+    (TimeoutError("timeout"), 500),                             # OSError (connect/command timeout)
+    (asyncpg.exceptions.ConnectionDoesNotExistError("x"), 500),
+    (asyncpg.exceptions.InterfaceError("pool closed"), 500),
+    (asyncpg.exceptions.DataError("x"), 400),
+    (asyncpg.exceptions.CheckViolationError("x"), 400),
+])
+def test_db_error_wrapped_01(chassis, call, err, src):
+    """Raw DB/network errors of mutex and slot calls surface as AzosError (400 bad data, else 500) chained to the cause"""
+    import asyncio
+    mem = _mem_failing(chassis, err)
+    with pytest.raises(AzosError) as got:
+        asyncio.run(_CALLS[call](mem))
+    assert got.value.src == src
+    assert got.value.__cause__ is err
+    assert call in str(got.value.frm)
+    assert ("mutex" if call.startswith("mutex") else "slot") in str(got.value).lower()
+
+
+def test_mutex_set_violation_still_429_01(chassis):
+    """The guard passes the mutex 429 through unchanged"""
+    import asyncio
+    mem = _mem_failing(chassis, asyncpg.exceptions.UniqueViolationError("dup"))
+    with pytest.raises(AzosError) as got:
+        asyncio.run(mem.mutex_set(MutexSetArgs(**_MUTEX_ARGS)))
+    assert got.value.src == 429
+    assert isinstance(got.value.__cause__, asyncpg.exceptions.UniqueViolationError)
+
+
+@pytest.mark.parametrize("err", [ValueError("x"), RuntimeError("x")])
+def test_non_db_error_not_wrapped_01(chassis, err):
+    """Non-DB errors (programming bugs) are not disguised as DB errors"""
+    import asyncio
+    mem = _mem_failing(chassis, err)
+    with pytest.raises(type(err)):
+        asyncio.run(mem.ram_slot_get(RamSlotGetArgs(ns="ns1", key="k1")))
 
 #endregion

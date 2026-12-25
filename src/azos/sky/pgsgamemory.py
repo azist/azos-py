@@ -413,14 +413,15 @@ def _is_transient_db_error(err: Exception) -> bool:
 @contextmanager
 def _db_guard(frm: str, entity: str = "task"):
     """
-    Wraps raw asyncpg errors of task/slot calls into `AzosError`: bad data -> 400, e.g. constraint/check violations such as
-    task args over 256 KB or slot value over 1 MB (23xxx), data exceptions (22xxx), client-side argument encoding errors
-    (e.g. int out of smallint range); any other DB error -> 500. `entity` names the object in the error message.
-    Not used by the TID which classifies raw errors via `_is_permanent_error`
+    Wraps raw asyncpg and network errors of mutex/slot/task calls into `AzosError`: bad data -> 400, e.g. constraint/check
+    violations such as task args over 256 KB or slot value over 1 MB (23xxx), data exceptions (22xxx), client-side argument
+    encoding errors (e.g. int out of smallint range); any other DB error and network errors (`OSError` incl. connect
+    timeouts, e.g. leaked after release retries are exhausted) -> 500. `AzosError` raised inside passes through as-is.
+    `entity` names the object in the error message. Not used by the TID sweep internals which leak raw errors to `_run_step`
     """
     try:
         yield
-    except (asyncpg.exceptions.PostgresError, asyncpg.exceptions.InterfaceError) as cause:
+    except (asyncpg.exceptions.PostgresError, asyncpg.exceptions.InterfaceError, OSError) as cause:
         bad = isinstance(cause, (asyncpg.exceptions.DataError,
                                  asyncpg.exceptions.IntegrityConstraintViolationError,
                                  ValueError))  # client-side argument encoding error is an InterfaceError + ValueError
@@ -623,8 +624,9 @@ class PgSGAMemory(SGAMemory):
         sql = (f"{SQL_MUTEX_LIST}{where_sql} ORDER BY {order_sql}"
                f" LIMIT ${len(params) + 1} OFFSET ${len(params) + 2}")
 
-        async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
-            rows = await conn.fetch(sql, *params, filter.paging_limit, filter.paging_offset)
+        with _db_guard("mutex_list", "mutex"):
+            async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
+                rows = await conn.fetch(sql, *params, filter.paging_limit, filter.paging_offset)
 
         return [MutexInfo(**row) for row in rows]
 
@@ -645,33 +647,34 @@ class PgSGAMemory(SGAMemory):
 
         gdid = self._gdid.generate("sga::tbl_mutex")
 
-        try:
-            # pg connection stores prepared statements automatically
-            async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
-                await conn.execute(
-                    *bind(
-                        SQL_MUTEX_SET,
-                        gdid=gdid,
-                        owner_app=args.owner_app,
-                        owner_cmp=args.owner_cmp,
-                        set_host=self.chassis.host[:sz.ENTITY_ID_MAX_LEN],
-                        set_utc=set_utc,
-                        set_actor=Ambient.get_user().name[:sz.ENTITY_ID_MAX_LEN],
-                        set_origin=self.chassis.origin,
-                        end_utc=end_utc,
-                        description=args.description,
-                        ns=args.ns,
-                        key=args.key,
-                        value=args.value,
-                    ),
-                )
-        except asyncpg.exceptions.UniqueViolationError as cause:
-            raise AzosError(
-                message=f"Mutex violation: ns=`{args.ns}` key=`{args.key}`",
-                topic="sgamemory",
-                frm=f"mutex_set(ns=`{args.ns}`, key=`{args.key}`)",
-                src=429,
-            ) from cause
+        with _db_guard("mutex_set", "mutex"):
+            try:
+                # pg connection stores prepared statements automatically
+                async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
+                    await conn.execute(
+                        *bind(
+                            SQL_MUTEX_SET,
+                            gdid=gdid,
+                            owner_app=args.owner_app,
+                            owner_cmp=args.owner_cmp,
+                            set_host=self.chassis.host[:sz.ENTITY_ID_MAX_LEN],
+                            set_utc=set_utc,
+                            set_actor=Ambient.get_user().name[:sz.ENTITY_ID_MAX_LEN],
+                            set_origin=self.chassis.origin,
+                            end_utc=end_utc,
+                            description=args.description,
+                            ns=args.ns,
+                            key=args.key,
+                            value=args.value,
+                        ),
+                    )
+            except asyncpg.exceptions.UniqueViolationError as cause:
+                raise AzosError(
+                    message=f"Mutex violation: ns=`{args.ns}` key=`{args.key}`",
+                    topic="sgamemory",
+                    frm=f"mutex_set(ns=`{args.ns}`, key=`{args.key}`)",
+                    src=429,
+                ) from cause
 
         return MutexHandle(g_mutex=gdid)
 
@@ -683,8 +686,9 @@ class PgSGAMemory(SGAMemory):
         if not self.is_daemon_active or self._pgc is None:
             return None
 
-        async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
-            was = await conn.fetchval(*bind(SQL_MUTEX_RELEASE, gdid=handle.g_mutex))
+        with _db_guard("mutex_release", "mutex"):
+            async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
+                was = await conn.fetchval(*bind(SQL_MUTEX_RELEASE, gdid=handle.g_mutex))
 
         return was is not None
 
@@ -731,8 +735,9 @@ class PgSGAMemory(SGAMemory):
         sql = (f"{SQL_SLOT_LIST}{where_sql} ORDER BY {order_sql}"
                f" LIMIT ${len(params) + 1} OFFSET ${len(params) + 2}")
 
-        async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
-            rows = await conn.fetch(sql, *params, filter.paging_limit, filter.paging_offset)
+        with _db_guard("ram_slot_list", "slot"):
+            async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
+                rows = await conn.fetch(sql, *params, filter.paging_limit, filter.paging_offset)
 
         return [RamSlotInfo(**row) for row in rows]
 
@@ -795,8 +800,9 @@ class PgSGAMemory(SGAMemory):
             return None
 
         now = Ambient.utc_now()
-        async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
-            row = await conn.fetchrow(*bind(SQL_SLOT_GET, ns=args.ns, key=args.key, gdid=args.gdid or 0, now=now))
+        with _db_guard("ram_slot_get", "slot"):
+            async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
+                row = await conn.fetchrow(*bind(SQL_SLOT_GET, ns=args.ns, key=args.key, gdid=args.gdid or 0, now=now))
 
         if row is None:
             return None
@@ -823,8 +829,9 @@ class PgSGAMemory(SGAMemory):
         if not self.is_daemon_active or self._pgc is None:
             return False
 
-        async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
-            was = await conn.fetchval(*bind(SQL_SLOT_DELETE, ns=args.ns, key=args.key, gdid=args.gdid or 0))
+        with _db_guard("ram_slot_delete", "slot"):
+            async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
+                was = await conn.fetchval(*bind(SQL_SLOT_DELETE, ns=args.ns, key=args.key, gdid=args.gdid or 0))
 
         return was is not None
 
