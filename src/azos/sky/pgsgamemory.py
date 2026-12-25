@@ -20,9 +20,9 @@ from azos.ambient import Ambient
 from azos.chassis import AppChassis, AppComponent
 from azos.daemons import IAsyncDaemonControl
 from azos.db.filters import Filter
-from azos.db.pgconnector import PgConnector, PgASTXlat, bind
+from azos.db.pgconnector import PgConnector, PgASTXlat, bind, json_encode
 from azos.descriptor import Descriptor
-from azos.exceptions import AzosError
+from azos.exceptions import AzosError, dump_error_into_dict
 from azos.gdid8 import GDIDGenerator
 import azos.sky.constraints as sz
 from azos.sky.sgamemory import (
@@ -324,6 +324,26 @@ WHERE
 RETURNING s."status"
 '''
 
+# Releases the slice as FAILED (500) permanently, regardless of retries left: used when retrying can not help,
+# e.g. a success release whose result is over the size limit (an implementation bug of the slice code)
+SQL_TASK_SLICE_RELEASE_FAILED_PERMANENTLY = f'''
+UPDATE tbl_taskslice s SET
+  "status"      = {sz.SLICE_STATUS_FAILED},
+  "status_utc"  = $now,
+  "status_host" = $host,
+  "status_msg"  = $msg,
+  "result"      = $result
+WHERE
+  {_SQL_SLICE_RELEASE_GUARD}
+RETURNING s."status"
+'''
+
+# Name of the DB check constraint limiting the slice result size (memory.pg.sql)
+SLICE_RESULT_MAXSIZE_CONSTRAINT = "chk_taskslice_result_maxsize"
+
+# Chars of the head and of the tail of an oversized slice result kept as a debugging snippet
+SLICE_RESULT_SNIPPET_CHARS = 1024
+
 # Releases the slice as succeeded (final)
 SQL_TASK_SLICE_RELEASE_SUCCESS = f'''
 UPDATE tbl_taskslice s SET
@@ -437,7 +457,7 @@ UPDATE tbl_taskslice s SET
   "status_utc"  = $now,
   "status_host" = $host,
   "status_msg"  = 'abandoned',
-  "result"      = '{{"error": "abandoned: slice timeout"}}'::jsonb
+  "result"      = '{{"error": {{"type": "SliceTimeout", "msg": "abandoned: slice timeout"}}}}'::jsonb
 FROM
   cand c, tbl_task t
 WHERE
@@ -1113,7 +1133,8 @@ class PgSGAMemory(SGAMemory):
     async def task_slice_release_failed(self, acquired: TaskAcquiredSlice, message: str, error: Exception) -> None:
         """
         Releases the acquired slice as failed: RETRYING (120) if retries remain, otherwise FAILED (500), decided atomically
-        (memory.tasks.prd.md §5.1). The error is stored in the slice `result`.
+        (memory.tasks.prd.md §5.1). The error is stored in the slice `result` as `{"error": dump_error_into_dict(error)}`
+        (structured, full disclosure, size limited).
         A release of an attempt which is no longer current is logged and dropped (§7.3).
         Unlike other calls this one does not require an active daemon (only a live connector), so that slices
         finishing during shutdown are not left to the abandoned slice reaper
@@ -1121,7 +1142,7 @@ class PgSGAMemory(SGAMemory):
         if self._pgc is None:
             return
 
-        result = {"error": f"{error.__class__.__name__}: {error}" if error is not None else None}
+        result = {"error": dump_error_into_dict(error, dump_level=100) if error is not None else None}
         await self._task_slice_release(SQL_TASK_SLICE_RELEASE_FAILED, acquired, message, result)
 
     @override
@@ -1130,12 +1151,40 @@ class PgSGAMemory(SGAMemory):
         Releases the acquired slice as SUCCEEDED (200, final) storing optional `result`.
         A release of an attempt which is no longer current is logged and dropped (memory.tasks.prd.md §7.3).
         Unlike other calls this one does not require an active daemon (only a live connector), so that slices
-        finishing during shutdown are not left to the abandoned slice reaper
+        finishing during shutdown are not left to the abandoned slice reaper.
+
+        A `result` over the DB size limit is an implementation bug of the slice code, nothing to retry: the slice is
+        FAILED (500) permanently storing `{"error": {...}, "snippet": "<head> ... <tail>"}` and `AzosError` 500 is raised.
+        The slice executor should log it as CRITICAL correlated by the task ctag and move on, e.g.::
+
+            log = LogStrand("slice-executor", rel=str(acquired.task.ctag))
+            except AzosError as err:
+                log.critical(f"Slice {acquired.slice.gdid} failed permanently", exc_info=err,
+                             extra={"g_task": acquired.task.gdid, "g_slice": acquired.slice.gdid,
+                                    "error": dump_error_into_dict(err)})
         """
         if self._pgc is None:
             return
 
-        await self._task_slice_release(SQL_TASK_SLICE_RELEASE_SUCCESS, acquired, message, result)
+        try:
+            await self._task_slice_release(SQL_TASK_SLICE_RELEASE_SUCCESS, acquired, message, result)
+        except AzosError as err:
+            check = err.__cause__
+            if not (isinstance(check, asyncpg.exceptions.CheckViolationError) and
+                    check.constraint_name == SLICE_RESULT_MAXSIZE_CONSTRAINT): raise # type: ignore
+
+            slc = acquired.slice
+            fail = AzosError(
+                message=f"Slice {slc.gdid} run #{slc.run_count} of task {slc.g_task} result is over the size limit: "
+                        f"slice FAILED permanently",
+                topic="sgamemory", frm="task_slice_release_success", src=500)
+            fail.__cause__ = check
+            text = json_encode(result)
+            n = SLICE_RESULT_SNIPPET_CHARS
+            snippet = text if len(text) <= 2 * n + 5 else f"{text[:n]} ... {text[-n:]}"
+            await self._task_slice_release(SQL_TASK_SLICE_RELEASE_FAILED_PERMANENTLY, acquired, "result too large",
+                                           {"error": dump_error_into_dict(fail, dump_level=100), "snippet": snippet})
+            raise fail from check
 
     async def _task_slice_release(self, sql: str, acquired: TaskAcquiredSlice, message: str, result: dict | None) -> None:
         """

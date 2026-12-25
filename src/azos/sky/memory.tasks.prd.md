@@ -254,6 +254,17 @@ otherwise                 → status 500 (FAILED)     -- exhausted, permanent
 `retry_limit = 0` ⇒ first failure is permanent. Sets `status_utc = now`, `status_host`, `status_msg`, `result` = error.
 Consequence: slice `500` is **always final**; the TID never has to compare `run_count` with `retry_limit`.
 
+**Error results are structured and size limited:** `result = {"error": dump_error_into_dict(error, dump_level=100)}`
+(`azos.exceptions`): type, message, the frame that threw, stack trace text, cause chain and exception group items, a JSON-ready
+DAG of ~8 KB max; oversized stack traces are cut into `start ... end` snippets first. The reaper stores
+`{"error": {"type": "SliceTimeout", "msg": "abandoned: slice timeout"}}`.
+
+**Oversized success result = permanent failure:** a `task_slice_release_success` whose `result` violates the 256 KB check
+(`chk_taskslice_result_maxsize`, compressed `pg_column_size`) is an implementation bug of the slice code, so retrying can not help:
+the slice is set to `500` regardless of retries left (same release guard), `status_msg = 'result too large'`,
+`result = {"error": {...}, "snippet": "<first 1 KB> ... <last 1 KB>"}`, and the call raises `AzosError` 500. The slice executor
+logs it as CRITICAL with the task `ctag` as log `rel` and moves on. The task then fails by R-RUN-3 (autofail) or waits (manual).
+
 ### 5.2 Back-off (acquire side)
 A slice in `120` is acquirable only when `now >= status_utc + backoff(run_count)`.
 `backoff(n) = min(cap, base * 2^(n-1))` + jitter. Defaults: `base = 5 s`, `cap = 300 s`, jitter ±20 %. Config-driven (confirmed, D12).
@@ -409,7 +420,7 @@ The cycle period is the SGA daemon cycle (`jitter_s`), shared by all daemon step
 ## 9. Observability
 
 - `status_msg` catalog (≤ 64 chars, `TASK_STATUS_MSG_MAX_LEN`): `started`, `retries/failures`, `all slices ok`, `slice failed`,
-  `expired before start`, `expired while running`, `antecedent missing`, `antecedent outcome`, `no slices`, `abandoned` (slice). `400`/`550` messages are supplied by the caller of `task_set_bad_request` / `task_kill`.
+  `expired before start`, `expired while running`, `antecedent missing`, `antecedent outcome`, `no slices`, `abandoned` (slice), `result too large` (slice). `400`/`550` messages are supplied by the caller of `task_set_bad_request` / `task_kill`.
 - Log every stamp (structured, see APM logging) at INFO with `ctag` as correlation, old→new status, rule id (`R-RUN-3`…), `N/S/F/R/X/C`.
 - Counters per cycle: tasks examined / stamped per target status / skipped-locked / cycle duration / slices reaped.
 - WARN if `skipped-locked` ratio is persistently high.

@@ -1,5 +1,5 @@
 """
-Provides custom exceptions and validation boilerplate (Validol)
+Provides custom exceptions, structured error dumps (`dump_error_into_dict`) and validation boilerplate (Validol)
 
 Copyright (C) 2023 Azist, MIT License
 """
@@ -7,6 +7,8 @@ Copyright (C) 2023 Azist, MIT License
 from collections.abc import Callable, Sequence
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
+import os
+import traceback
 from typing import Any
 
 from azos.utils import as_datetime
@@ -115,6 +117,115 @@ class ValidolBatchError(ExceptionGroup[ValidolError], AzosError):
         return (f"ValidolBatchError(schema={self.frm!r}, "
                 f"errors={list(self.exceptions)!r}, src={self.src})")
 
+
+
+#region *** Error dumps ***
+
+# Progressively tighter dump limits tried in order until the dump fits `max_str_size`:
+# (trace chars (None = all, 0 = drop), message chars (None = all), cause depth, group items).
+# Stack traces are shrunk first (turned into "start ... end" snippets), then messages, then cause chains and groups
+_DUMP_LIMITS = (
+    (None, None, 8, 32),
+    (4000, None, 8, 32),
+    (2000, None, 8, 16),
+    (1000, 4000, 4, 16),
+    (500, 2000, 4, 8),
+    (250, 1000, 2, 8),
+    (0, 500, 2, 4),
+    (0, 250, 1, 2),
+    (0, 100, 0, 0),
+)
+
+
+def dump_error_into_dict(err: BaseException, max_str_size: int = 8000, dump_level: int = 100) -> dict:
+    """
+    Dumps an exception into a JSON-ready dict (a DAG of str/int/None values, lists and dicts only, never cyclic),
+    e.g. to store it in a `jsonb` column or return it in an API response.
+
+    `max_str_size` is the approximate total length of all strings including key names (an estimate of the JSON size,
+    not exact). When the dump does not fit, stack traces are progressively shrunk into `start ... end` snippets, then
+    messages, then the cause chain and exception group items are cut.
+
+    `dump_level` controls the disclosure:
+      - 0: public - `type` (class name), `msg`, `status_code` of `AzosError`, `group` items. NO stack info or causes,
+        which may leak private process details to public users;
+      - 1: + module-qualified `type`, `azos` details (`topic`, `frm`, `src`, `status_code`) and the `frame` that threw
+        (file name, line, function);
+      - 2: + the `frame` source line and full file path, and the `cause` chain (`__cause__` / implicit `__context__`);
+      - 3 and above (100 = full): + the `trace` text of the whole stack
+    """
+    for trace_cap, msg_cap, depth, group_cap in _DUMP_LIMITS:
+        result = _dump_error(err, dump_level, trace_cap, msg_cap, depth, group_cap, set())
+        if _est_size(result) <= max_str_size:
+            return result
+    return {"type": _snip(type(err).__name__, 100), "msg": _snip(_err_msg(err), 100)}  # hard floor
+
+
+def _dump_error(err: BaseException, level: int, trace_cap: int | None, msg_cap: int | None,
+                depth: int, group_cap: int, seen: set[int]) -> dict:
+    seen.add(id(err))
+    cls = type(err)
+    result: dict[str, Any] = {
+        "type": cls.__name__ if level <= 0 or cls.__module__ == "builtins" else f"{cls.__module__}.{cls.__qualname__}",
+        "msg": _snip(_err_msg(err), msg_cap),
+    }
+
+    if isinstance(err, ValidolError): result["field"] = err.field  # public: tells the caller which field is bad
+
+    if isinstance(err, AzosError):
+        if level <= 0:
+            result["status_code"] = err.status_code
+        else:
+            result["azos"] = {"topic": err.topic, "frm": err.frm, "src": err.src, "status_code": err.status_code}
+
+    if level >= 1 and err.__traceback__ is not None:
+        frames = traceback.extract_tb(err.__traceback__)
+        if frames:
+            last = frames[-1]  # the frame that threw
+            frame: dict[str, Any] = {"file": last.filename if level >= 2 else os.path.basename(last.filename),
+                                     "line": last.lineno, "func": last.name}
+            if level >= 2 and last.line: frame["code"] = _snip(last.line, 256)
+            result["frame"] = frame
+            if level >= 3 and trace_cap != 0:
+                result["trace"] = _snip("".join(traceback.format_list(frames)), trace_cap)
+
+    if isinstance(err, BaseExceptionGroup) and group_cap > 0:
+        items = [e for e in err.exceptions if id(e) not in seen]
+        result["group"] = [_dump_error(e, level, trace_cap, msg_cap, depth, group_cap, seen) for e in items[:group_cap]]
+        if len(items) > group_cap: result["group_more"] = len(items) - group_cap
+
+    if level >= 2 and depth > 0:
+        cause = err.__cause__ if err.__cause__ is not None else (None if err.__suppress_context__ else err.__context__)
+        if cause is not None and id(cause) not in seen:
+            result["cause"] = _dump_error(cause, level, trace_cap, msg_cap, depth - 1, group_cap, seen)
+
+    return result
+
+
+def _err_msg(err: BaseException) -> str:
+    """Error message text: `str(err)`, except `ExceptionGroup` whose str() appends the sub-exception count"""
+    if isinstance(err, BaseExceptionGroup): return str(err.message)
+    try:
+        return str(err)
+    except Exception:  # a broken __str__ must not break the dump
+        return f"<unprintable {type(err).__name__}>"
+
+
+def _snip(text: str, cap: int | None) -> str:
+    """Returns `text` or, when longer than `cap`, its `start ... end` snippet of about `cap` chars"""
+    if cap is None or len(text) <= cap: return text
+    half = max(1, (cap - 5) // 2)
+    return f"{text[:half]} ... {text[-half:]}"
+
+
+def _est_size(obj: Any) -> int:
+    """Approximate JSON size of a dump: string lengths (incl. key names) plus a little syntax overhead"""
+    if isinstance(obj, str): return len(obj) + 2
+    if isinstance(obj, dict): return 2 + sum(len(k) + 4 + _est_size(v) for k, v in obj.items())
+    if isinstance(obj, list): return 2 + sum(1 + _est_size(v) for v in obj)
+    return 6  # int / None / bool
+
+#endregion
 
 
 class Validol:
@@ -373,9 +484,9 @@ class Validol:
         (both naive, or both aware with the same UTC offset), otherwise a `ValidolError` is emitted.
         A plain `date` has no zone, so it is taken in the time zone of the datetime it is compared with.
         """
-        val = getattr(self._target, attr, None)
         schema = self._target.__class__.__name__
-        if not self._check_date_type(schema, attr, val, required): return self
+        val = self._get_date(schema, attr, required)
+        if val is None: return self
         return self._check_date_range(schema, attr, val, min, max)
 
 
@@ -392,18 +503,19 @@ class Validol:
             if bound is not None and not Validol._is_utc(bound):
                 raise ValueError(f"Validol.is_utc_date('{attr}') {name} constraint must be UTC, got {bound!r}")
 
-        val = getattr(self._target, attr, None)
         schema = self._target.__class__.__name__
-        if not self._check_date_type(schema, attr, val, required): return self
+        val = self._get_date(schema, attr, required)
+        if val is None: return self
 
         if not Validol._is_utc(val):
             self.emit(ValidolError(schema=schema, field=attr,
-                message=f"Date field '{attr}' must be UTC (naive or UTC time zone), got UTC offset {val.utcoffset()}"))
+                message=f"Date field '{attr}' must be UTC (naive or UTC time zone), "
+                        f"got UTC offset {as_datetime(val).utcoffset()}"))
             return self
 
         # all sides are UTC: dropping the (zero offset) zone converts nothing and makes naive/aware comparable
-        drop = lambda d: None if d is None else as_datetime(d).replace(tzinfo=None)
-        return self._check_date_range(schema, attr, drop(val), drop(min), drop(max), min_label=min, max_label=max)
+        return self._check_date_range(schema, attr, Validol._naive(val), Validol._naive_null(min), Validol._naive_null(max),
+                                      min_label=min, max_label=max)
 
 
     @staticmethod
@@ -414,20 +526,35 @@ class Validol:
         return offset is None or offset.total_seconds() == 0
 
 
-    def _check_date_type(self, schema: str, attr: str, val: Any, required: bool) -> bool:
-        """Emits an error unless `val` is a date/datetime (or None when not required); True = continue checking"""
+    @staticmethod
+    def _naive(d: date) -> datetime:
+        """A UTC date/datetime as a naive datetime (only for values already known to be UTC: drops a zero offset)"""
+        return as_datetime(d).replace(tzinfo=None)
+
+
+    @staticmethod
+    def _naive_null(d: date | None) -> datetime | None:
+        return None if d is None else Validol._naive(d)
+
+
+    def _get_date(self, schema: str, attr: str, required: bool) -> date | None:
+        """
+        Returns the date/datetime value of `attr` to check further, or None to stop: the value is absent (an error
+        is emitted when `required`) or it is not a date/datetime (an error is emitted)
+        """
+        val = getattr(self._target, attr, None)
         if val is None:
             if required:
                 self.emit(ValidolError(schema=schema, field=attr,
                     message=f"Date field '{attr}' is required"))
-            return False
+            return None
 
         if not isinstance(val, date):  # datetime is a subclass of date
             self.emit(ValidolError(schema=schema, field=attr,
                 message=f"Field '{attr}' must contain a date or datetime value"))
-            return False
+            return None
 
-        return True
+        return val
 
 
     def _check_date_range(self, schema: str, attr: str, val: date,

@@ -250,7 +250,7 @@ class TestPgSGAMemoryTaskTid(PgSGAMemoryTestHarness):
                 await self.tid(mem)
             row = await self.slice_row(mem, acq.slice.gdid)
             assert row["status"] == 120 and row["status_msg"] == "abandoned"
-            assert row["result"] == {"error": "abandoned: slice timeout"}
+            assert row["result"] == {"error": {"type": "SliceTimeout", "msg": "abandoned: slice timeout"}}
             assert await self.task_status(mem, h.g_task) == sz.TASK_STATUS_RETRYING
         self.run(body)
 

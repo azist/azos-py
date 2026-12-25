@@ -5,8 +5,10 @@ by `retry_limit`, the release guard (status 100 AND run_count) and oversized res
 Copyright (C) 2020 - 2026 Azist, MIT License
 """
 
+import json
 import secrets
 
+import asyncpg
 import pytest
 
 import azos.sky.constraints as sz
@@ -50,7 +52,9 @@ class TestPgSGAMemoryTaskRelease(PgSGAMemoryTestHarness):
             await mem.task_slice_release_failed(acq, "oops", ValueError("bad value"))
             row = await self.slice_row(mem, acq.slice.gdid)
             assert row["status"] == sz.SLICE_STATUS_RETRYING and row["status_msg"] == "oops"
-            assert row["result"] == {"error": "ValueError: bad value"}
+            err = row["result"]["error"]
+            assert err["type"] == "ValueError" and err["msg"] == "bad value"
+            assert "frame" not in err  # never raised, so there is no traceback
         self.run(body)
 
 
@@ -113,7 +117,7 @@ class TestPgSGAMemoryTaskRelease(PgSGAMemoryTestHarness):
                 assert b is not None and b.slice.gdid == a.slice.gdid and b.slice.run_count == 2
                 await mem.task_slice_release_success(a, "late A", {"who": "A"})
                 row = await self.slice_row(mem, a.slice.gdid)
-                assert row["status"] == 100 and row["run_count"] == 2 and row["result"] == {"error": "abandoned: slice timeout"}
+                assert row["status"] == 100 and row["run_count"] == 2 and row["result"] == {"error": {"type": "SliceTimeout", "msg": "abandoned: slice timeout"}}
                 await mem.task_slice_release_success(b, "B", {"who": "B"})
             row = await self.slice_row(mem, a.slice.gdid)
             assert row["status"] == 200 and row["result"] == {"who": "B"}
@@ -144,16 +148,75 @@ class TestPgSGAMemoryTaskRelease(PgSGAMemoryTestHarness):
 
     def test_release_result_too_big_01(self):
         """
-        A result over 256 KB is rejected with AzosError 400 and NOT retried; the slice stays in flight (100) until
-        the worker releases it as failed or the reaper picks it up (open issue #9)
+        A success release with a result over the 256 KB limit is an implementation bug: the slice is FAILED (500)
+        permanently even with retries left, the result holds the structured error and a head ... tail snippet,
+        and the caller gets AzosError 500
         """
+        async def body(mem: PgSGAMemory):
+            await self.create_started(mem, slices=1, retry_limit=5)
+            acq = await self.acquire(mem)
+            blob = secrets.token_hex(200_000)
+            with pytest.raises(AzosError) as e:
+                await mem.task_slice_release_success(acq, "big", {"blob": blob})
+            assert e.value.src == 500 and "over the size limit" in e.value.message
+            assert isinstance(e.value.__cause__, asyncpg.exceptions.CheckViolationError)
+
+            row = await self.slice_row(mem, acq.slice.gdid)
+            assert row["status"] == sz.SLICE_STATUS_FAILED and row["status_msg"] == "result too large"
+            err = row["result"]["error"]
+            assert err["type"] == "azos.exceptions.AzosError" and err["azos"]["src"] == 500
+            assert err["cause"]["type"] == "asyncpg.exceptions.CheckViolationError"
+            snippet = row["result"]["snippet"]
+            assert snippet.startswith('{"blob": "' + blob[:100]) and " ... " in snippet and snippet.endswith(blob[-100:] + '"}')
+            assert len(snippet) <= 2 * 1024 + 5
+
+            # the worker's own failure release after that is a stale no-op
+            await mem.task_slice_release_failed(acq, "after", e.value)
+            assert (await self.slice_row(mem, acq.slice.gdid))["status"] == sz.SLICE_STATUS_FAILED
+        self.run(body)
+
+
+    def test_release_result_too_big_fails_task_01(self):
+        """AUTOFAIL: the permanently failed slice fails the task at the next sweep; MANUAL: the task stays 120"""
+        async def body(mem: PgSGAMemory):
+            auto = await self.create_started(mem, slices=2, mode=sz.TASK_MODE_AUTOFAIL, retry_limit=5, nice=-1)
+            manual = await self.create_started(mem, slices=2, mode=sz.TASK_MODE_MANUAL, retry_limit=5)
+            for _ in range(4):  # all slices of both tasks
+                acq = await self.acquire(mem)
+                assert acq is not None
+                with pytest.raises(AzosError):
+                    await mem.task_slice_release_success(acq, "big", {"blob": secrets.token_hex(200_000)})
+            await self.tid(mem)
+            assert await self.task_status(mem, auto.g_task) == sz.TASK_STATUS_FAILED
+            assert await self.task_status(mem, manual.g_task) == sz.TASK_STATUS_RETRYING
+        self.run(body)
+
+
+    def test_release_result_too_big_stale_01(self):
+        """An oversized success release of an attempt which is no longer current is dropped silently, nothing changes"""
         async def body(mem: PgSGAMemory):
             await self.create_started(mem, slices=1)
             acq = await self.acquire(mem)
-            with pytest.raises(AzosError) as e:
-                await mem.task_slice_release_success(acq, "big", {"blob": secrets.token_hex(200_000)})
-            assert e.value.src == 400
-            assert (await self.slice_row(mem, acq.slice.gdid))["status"] == 100
-            await mem.task_slice_release_failed(acq, "result too big", e.value)
-            assert (await self.slice_row(mem, acq.slice.gdid))["status"] == 120
+            await mem.task_slice_release_success(acq, "ok", {"x": 1})
+            await mem.task_slice_release_success(acq, "big", {"blob": secrets.token_hex(200_000)})  # no raise
+            row = await self.slice_row(mem, acq.slice.gdid)
+            assert row["status"] == sz.SLICE_STATUS_SUCCEEDED and row["result"] == {"x": 1}
+        self.run(body)
+
+
+    def test_release_failed_huge_error_01(self):
+        """A failure with a huge error message stores a structured, size-limited error"""
+        async def body(mem: PgSGAMemory):
+            await self.create_started(mem, slices=1, retry_limit=1)
+            acq = await self.acquire(mem)
+            try:
+                raise RuntimeError("x" * 1_000_000)
+            except RuntimeError as err:
+                await mem.task_slice_release_failed(acq, "huge", err)
+            row = await self.slice_row(mem, acq.slice.gdid)
+            assert row["status"] == sz.SLICE_STATUS_RETRYING
+            err = row["result"]["error"]
+            assert err["type"] == "RuntimeError" and " ... " in err["msg"] and len(err["msg"]) < 9000
+            assert err["frame"]["func"] == "body" and "trace" in err
+            assert len(json.dumps(row["result"])) < 10_000
         self.run(body)
