@@ -57,6 +57,7 @@ and slice timeouts, and tests run the TID cycle directly (`self.tid(mem)`).
 | `sgamemory_steps_tests.py` | no | daemon cycle `do_work`/`_run_step`: step isolation, error escalation and recovery, stopping |
 | `pgsgamemory_task_eval_tests.py` | no | TID rule evaluator `evaluate_task`: PRD §4.4 truth table, time boundaries, antecedent matrix, properties |
 | `pgsgamemory_task_unit_tests.py` | no | transient error classification, acquire record split, config clamping, spread rotation, release retry loop, mutex/slot DB error wrapping |
+| `tasks_tests.py` | partly | `TaskDaemon`: naming, outcomes, timeout, parallelism, acquire/release errors, logging, stopping (fake memory); end-to-end (DB) |
 | `pgsgamemory_mutex_tests.py` | yes | set, conflict (429), takeover of expired, races, release (also after close), drop cycle, list |
 | `pgsgamemory_slot_tests.py` | yes | set/get/delete, last-wins, `gdid` version check, expiry, drop cycle, list, 1 MB limit, get on inactive memory (503) |
 | `pgsgamemory_task_crud_tests.py` | yes | create, unique `ctag` (duplicate = 409), info, list, slice list/info, kill, bad request |
