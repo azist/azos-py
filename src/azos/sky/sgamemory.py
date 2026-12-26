@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from random import uniform
 from typing import Awaitable, Callable, override
+from uuid import UUID
 
 from azos.db.filters import Filter
 from azos.exceptions import Validol
@@ -162,8 +163,8 @@ def _utc_after(end: date, start: date) -> bool:
 @dataclass(frozen=True, slots=True)
 class TaskCreateArgs:
     """
-    Arguments to create task, upon creation the system assigns a unique g_task and ctag trace id to the task, which
-     are returned in `TaskHandle`
+    Arguments to create task, upon creation the system assigns a unique g_task to the task, which is returned in `TaskHandle`
+    along with the `ctag` supplied here
     """
 
     @dataclass(frozen=True, slots=True)
@@ -185,6 +186,16 @@ class TaskCreateArgs:
                 .test('Args must be a dict within entry count limit', lambda v: isinstance(v.target.args, dict) and len(v.target.args) <= sz.TASK_ARGS_MAX_ENTRY_COUNT) \
                 .throw()
 
+
+    ctag: UUID
+    """
+    Unique id of this task supplied by the caller: the log correlation tag and the idempotency key of `task_create`.
+    A second create with the same `ctag` fails with `AzosError(src=409)`, so a create call which failed with an unknown outcome
+    (e.g. a lost DB connection) can be safely repeated:
+      - generate it ONCE before the first attempt (`uuid4()`) and pass the same value on every retry;
+      - if the caller itself may crash and restart, save it first or derive it, e.g. `uuid5(ns, f"{file_id}:{run_no}")`. Include a
+        run number: a failed task is rerun as a NEW task which needs a new `ctag`.
+    """
 
     title: str
     """Task title used for admin/UI"""
@@ -263,6 +274,7 @@ class TaskCreateArgs:
 
     def __post_init__(self):
         Validol(self) \
+          .test('ctag must be a non-zero UUID', lambda v: isinstance(v.target.ctag, UUID) and v.target.ctag.int != 0) \
           .is_str('title', True, 1, sz.TASK_TITLE_MAX_LEN) \
           .is_str('app', True, 1, sz.APP_NAME_MAX_LEN) \
           .is_str('component', True, 1, sz.APP_COMPONENT_MAX_LEN) \
@@ -690,6 +702,8 @@ class SGAMemory(AsyncDaemon):
         Creates a new task in SGA. Returns a handle to the task or None if the system is shutting down.
         The task is created in CREATED state (0) and is not eligible for execution until the task invariant daemon moves it
         into RUNNING (100) once its start date arrives and its antecedent (if any) allows (memory.tasks.prd.md §4.1).
+        Throws `AzosError(src=409)` creating nothing if a task with the same `args.ctag` already exists: when retrying a create with
+        an unknown outcome this means that the earlier call did succeed. Get that task using `task_list` filtered by `ctag`.
         """
 
     @abstractmethod

@@ -34,6 +34,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta
 from typing import Any, Awaitable, Callable, Iterator
 from urllib.parse import urlparse
+from uuid import uuid4
 
 import pytest
 
@@ -195,7 +196,7 @@ class PgSGAMemoryTestHarness:
             slices = 0
         sd = Ambient.utc_now() + timedelta(seconds=start_in)
         data: dict[str, Any] = dict(
-            title="test task", app=TEST_APP, component=TEST_CMP, nice=0,
+            ctag=uuid4(), title="test task", app=TEST_APP, component=TEST_CMP, nice=0,
             start_utc=sd, end_utc=sd + timedelta(seconds=duration),
             mode=sz.TASK_MODE_AUTOFAIL, retry_limit=2, slice_timeout_sec=60,
             g_antecedent=None, antecedent_success=True, principal_id=None, status_msg=None,

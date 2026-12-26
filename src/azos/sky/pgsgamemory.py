@@ -12,7 +12,6 @@ from itertools import count
 from random import uniform
 from time import monotonic, perf_counter
 from typing import override
-from uuid import uuid4
 
 import asyncpg
 
@@ -188,6 +187,9 @@ _SQL_TASK_SLICE_INFO_WHERE = '''FROM tbl_taskslice s JOIN tbl_task t ON t."gdid"
 WHERE s."gdid" = $g_slice AND s."g_task" = $g_task'''
 SQL_TASK_SLICE_INFO = f'SELECT {_SQL_SLICE_COLS} {_SQL_TASK_SLICE_INFO_WHERE}'
 SQL_TASK_SLICE_INFO_DETAILED = f'SELECT {_SQL_SLICE_COLS}, {_SQL_SLICE_DETAIL_COLS} {_SQL_TASK_SLICE_INFO_WHERE}'
+
+# Name of the DB unique constraint on the task `ctag`: the idempotency key of task creation (memory.pg.sql)
+TASK_CTAG_CONSTRAINT = "uk_task_ctag"
 
 # Inserts a new task in CREATED status (memory.tasks.prd.md §5.4)
 SQL_TASK_INSERT = f'''INSERT INTO tbl_task
@@ -1106,6 +1108,8 @@ class PgSGAMemory(SGAMemory):
         """
         Inserts the task in CREATED status (0) and all its slices (status 0, `seq` = 0..N-1) in one transaction
         (memory.tasks.prd.md §5.4). The TID moves the task into RUNNING once its start date/antecedent allow.
+        Raises `AzosError(src=409)` if a task with this `ctag` already exists; a racing create of the same `ctag` waits for the
+        other transaction and then fails or succeeds depending on its outcome.
         Returns None if the system can not create tasks now, e.g. shutting down.
         """
         if not self.is_daemon_active or self._pgc is None or self._gdid is None:
@@ -1114,12 +1118,11 @@ class PgSGAMemory(SGAMemory):
         now = Ambient.utc_now()
         host = self.chassis.host[:sz.HOST_MAX_LEN]
         g_task = self._gdid.generate("sga::tbl_task")
-        ctag = str(uuid4())
 
         task_stmt = bind(
             SQL_TASK_INSERT,
             gdid=g_task,
-            ctag=ctag,
+            ctag=args.ctag,
             title=args.title,
             app=args.app,
             cmp=args.component,
@@ -1158,15 +1161,25 @@ class PgSGAMemory(SGAMemory):
         ]
 
         with _db_guard("task_create"):
-            async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
-                async with conn.transaction():
-                    await conn.execute(*task_stmt)
-                    # all slice statements share the same compiled SQL text, only args differ
-                    await conn.executemany(slice_stmts[0][0], [stmt[1:] for stmt in slice_stmts])
+            try:
+                async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
+                    async with conn.transaction():
+                        await conn.execute(*task_stmt)
+                        # all slice statements share the same compiled SQL text, only args differ
+                        await conn.executemany(slice_stmts[0][0], [stmt[1:] for stmt in slice_stmts])
+            except asyncpg.exceptions.UniqueViolationError as cause:
+                if cause.constraint_name != TASK_CTAG_CONSTRAINT: raise  # type: ignore
+                raise AzosError(
+                    message=f"Task with ctag=`{args.ctag}` already exists",
+                    topic="sgamemory",
+                    frm=f"task_create(ctag=`{args.ctag}`)",
+                    src=409,
+                    status_code=409,
+                ) from cause
 
-        self._log.info(f"Created task {g_task} ctag={ctag} `{args.title}` for {args.app}:{args.component} "
+        self._log.info(f"Created task {g_task} ctag={args.ctag} `{args.title}` for {args.app}:{args.component} "
                        f"with {len(slice_stmts)} slice(s)")
-        return TaskHandle(g_task=g_task, ctag=ctag)
+        return TaskHandle(g_task=g_task, ctag=str(args.ctag))
 
     def _next_acquire_skip(self) -> int:
         """Returns the acquire spread skip for this call and advances the per-process rotation 0..spread-1"""

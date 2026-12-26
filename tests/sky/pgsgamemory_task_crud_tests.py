@@ -5,9 +5,11 @@ Integration tests of `PgSGAMemory` task create / read / list and the task-level 
 Copyright (C) 2020 - 2026 Azist, MIT License
 """
 
+import asyncio
 import secrets
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -59,6 +61,49 @@ class TestPgSGAMemoryTaskCrud(PgSGAMemoryTestHarness):
             self.task_args(duration=-1)
         with pytest.raises(Exception):
             self.task_args(mode=7)
+
+
+    @pytest.mark.parametrize("ctag", [None, "", "8f14e45f-ceea-467f-a1d6-0f1d2c3b4a59", 1, UUID(int=0)])
+    def test_create_ctag_validation_01(self, ctag):
+        """`ctag` must be a non-zero UUID object"""
+        with pytest.raises(ValidolBatchError):
+            self.task_args(ctag=ctag)
+
+
+    def test_create_ctag_supplied_01(self):
+        """The caller's ctag is stored, returned in the handle and finds the task"""
+        async def body(mem: PgSGAMemory):
+            ctag = uuid4()
+            h = await self.create_task(mem, ctag=ctag)
+            assert h.ctag == str(ctag) and (await self.task_row(mem, h.g_task))["ctag"] == ctag
+            assert [t.to_handle() for t in await mem.task_list(Filter(where=f"ctag == '{ctag}'"))] == [h]
+        self.run(body)
+
+
+    def test_create_duplicate_ctag_01(self):
+        """A second create with the same ctag fails with 409 and inserts nothing, even once the task is terminal"""
+        async def body(mem: PgSGAMemory):
+            args = self.task_args(slices=2)
+            h = await mem.task_create(args)
+            for _ in range(2):
+                with pytest.raises(AzosError) as e:
+                    await mem.task_create(args)
+                assert e.value.src == 409 and e.value.status_code == 409 and str(args.ctag) in e.value.message
+                assert await self.count(mem, "tbl_task") == 1 and await self.count(mem, "tbl_taskslice") == 2
+                await mem.task_kill(h, "kill")
+            assert await mem.task_create(self.task_args()) is not None  # another ctag is fine
+        self.run(body)
+
+
+    def test_create_duplicate_ctag_race_01(self):
+        """Racing creates of one ctag: exactly one wins, all others get 409"""
+        async def body(mem: PgSGAMemory):
+            args = self.task_args(slices=2)
+            got = await asyncio.gather(*(mem.task_create(args) for _ in range(8)), return_exceptions=True)
+            assert sum(isinstance(g, TaskHandle) for g in got) == 1
+            assert [g.src for g in got if isinstance(g, AzosError)] == [409] * 7
+            assert await self.count(mem, "tbl_task") == 1 and await self.count(mem, "tbl_taskslice") == 2
+        self.run(body)
 
 
     def test_create_args_too_big_01(self):

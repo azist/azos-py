@@ -42,7 +42,7 @@ storage-agnostic so we could implement task memory in a polyglot style in future
 - Purging/retention of terminal tasks and slices.
 - Admin UX for kill / manual stop / slice reset (only the memory calls `task_kill` and `task_slice_reset` (§7.6) and their *interaction* with the TID are specified).
 - Returning a task result (a task has none by design).
-- New columns or DDL changes beyond the partial indexes of §6.2 / §5.3 / §7.1 (`idx_task_active`, `idx_task_runq`, `idx_taskslice_pending`, `idx_taskslice_inflight`). `memory.pg.sql` states DBAs must not alter it.
+- New columns or DDL changes beyond `uk_task_ctag` (§5.4) and the partial indexes of §6.2 / §5.3 / §7.1 (`idx_task_active`, `idx_task_runq`, `idx_taskslice_pending`, `idx_taskslice_inflight`). `memory.pg.sql` states DBAs must not alter it.
 
 ---
 
@@ -298,6 +298,16 @@ Task row **and all its slices** are inserted in **one transaction**. Slice initi
 The task row carries `slice_timeout_sec` (`1..86400`, `NOT NULL`), supplied by the creator.
 Hence R-NEW-1 can only legitimately fire on a malformed/foreign-inserted task.
 
+**Idempotent creation:** the caller supplies `TaskCreateArgs.ctag` (non-zero UUID), which is unique (`uk_task_ctag`). Creating a task with an existing
+`ctag` creates nothing and raises `AzosError` `409`; the existing task is not returned (it may be looked up with `task_list` by `ctag`).
+A create whose outcome is unknown (lost DB connection) is therefore safe to repeat with the **same** `ctag`: it either creates the task, or fails with `409`
+as the first call did commit. Rules for callers:
+- generate the `ctag` once, before the first attempt, never inside the retry loop;
+- a caller which may crash and restart saves it first or derives it (e.g. `uuid5` of file id **and run number**: a rerun of a failed task is a new task);
+- the protection lasts as long as the task row (a purged `ctag` may be used again).
+
+`ctag` is a key only here: all other calls identify the task by `g_task`.
+
 ---
 
 ## 6. TID algorithm & concurrency
@@ -504,6 +514,7 @@ The cycle period is the SGA daemon cycle (`jitter_s`), shared by all daemon step
 11. **Generic plans** (§7.1): the hot SQL `PREPARE`d with `plan_cache_mode = force_generic_plan` and `enable_seqscan = off` uses its
     partial index (acquire: `idx_task_runq` + `idx_taskslice_pending`, reaper: `idx_taskslice_inflight`, TID page: `idx_task_active`);
     acquire never sorts the task backlog; a status bound as a parameter loses the partial index (self check).
+12. **Idempotent create** (§5.4): same `ctag` ⇒ `409` and nothing inserted, also when racing or when the task is already terminal; `ctag` validation.
 
 ---
 
@@ -530,5 +541,6 @@ The cycle period is the SGA daemon cycle (`jitter_s`), shared by all daemon step
 | D17 | TID sweeps run under the advisory SGA mutex `[sga, tid]` (set → sweep → release in `finally`); task rows are read without locks. | Cuts cluster load to one sweeping process at a time and removes WAL for unchanged tasks; correctness rests on the observed-status guard, so a lost mutex (UNLOGGED table, failover) only costs a duplicate sweep. Alt: row locks with `SKIP LOCKED` in every process (old design) - N× reads and lock WAL on every live task each cycle. |
 | D18 | MANUAL tasks with a failed slice stay stuck (no auto-expiry); the admin reruns a slice via `task_slice_reset` (500 → 120, `run_count` kept = one more try, allowed past `ed_utc`) or kills the task. | User decision: stuck manual tasks are surfaced on the admin UI. Keeping `run_count` preserves the release guard (§7.3); a fresh retry budget would need DDL. |
 | D19 | A dependent task also waits for slices in flight (`100`, not `120`) of its terminal antecedent (R-NEW-5). | "Completed" must mean that no antecedent work is running, else e.g. a cleanup task would run alongside it. |
+| D20 | `ctag` is supplied by the task creator and unique: the idempotency key of `task_create`; a duplicate fails with `409`, the existing task is not returned (§5.4). | A lost commit response made a retried create produce a duplicate task. Returning the existing task could hide a `ctag` reused for different work. |
 
 
