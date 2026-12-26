@@ -33,6 +33,8 @@ from azos.sky.sgamemory import MutexHandle, MutexSetArgs, RamSlotGetArgs, TaskAc
     asyncpg.exceptions.CrashShutdownError("x"),            # 57P02
     asyncpg.exceptions.CannotConnectNowError("x"),         # 57P03 starting up
     asyncpg.exceptions.TooManyConnectionsError("x"),       # 53300
+    asyncpg.exceptions.ReadOnlySQLTransactionError("x"),   # 25006 demoted node after failover
+    asyncpg.exceptions.QueryCanceledError("x"),            # 57014 statement_timeout / canceled by admin
     ConnectionRefusedError("x"),                           # OSError
     TimeoutError("x"),                                     # OSError (client command/acquire timeout)
     OSError("x"),
@@ -46,7 +48,6 @@ def test_transient_01(err):
     asyncpg.exceptions.CheckViolationError("x"),           # e.g. result over 256 KB
     asyncpg.exceptions.DataError("x"),
     asyncpg.exceptions.UndefinedTableError("x"),
-    asyncpg.exceptions.QueryCanceledError("x"),            # statement_timeout
     asyncpg.exceptions.InterfaceError("x"),                # e.g. pool closed
     ValueError("x"),
     RuntimeError("x"),
@@ -171,6 +172,9 @@ class _FakeConn:
     def __init__(self, script: list):
         self.script = list(script)
         self.calls = 0
+        self.terminated = 0
+
+    def terminate(self): self.terminated += 1
 
     async def fetchval(self, *args):
         self.calls += 1
@@ -295,6 +299,14 @@ def test_release_success_bad_result_fails_permanently_01(chassis, fake_clock):
     conn, err = _release(chassis, [asyncpg.exceptions.UntranslatableCharacterError("nul"), 500])
     assert isinstance(err, AzosError) and err.src == 500 and "can not be stored" in err.message
     assert conn.calls == 2 and fake_clock["sleeps"] == []
+
+
+@pytest.mark.parametrize("err, terminated", [
+    (asyncpg.exceptions.ReadOnlySQLTransactionError("read-only"), 1), (asyncpg.exceptions.QueryCanceledError("timeout"), 0)])
+def test_release_retries_failover_errors_01(chassis, fake_clock, err, terminated):
+    """Read-only node and canceled query are retried; only the connection to the read-only node is dropped"""
+    conn, leaked = _release(chassis, [err, 200])
+    assert leaked is None and conn.calls == 2 and conn.terminated == terminated and len(fake_clock["sleeps"]) == 1
 
 
 def test_release_lost_response_confirmed_01(chassis, fake_clock):

@@ -2,11 +2,11 @@
 
 | | |
 |---|---|
-| **Status** | Draft v2 — open questions resolved (§12/§13); ready for implementation |
+| **Status** | v2 — implemented; decisions in §12 |
 | **Area** | `azos.sky` — SGA Distributed Memory, Task layer |
 | **Source of truth (schema)** | [memory.pg.sql](./memory.pg.sql) — `tbl_task`, `tbl_taskslice` |
 | **API surface** | [sgamemory.py](./sgamemory.py) — `task_slice_acquire`, `task_slice_release_success`, `task_slice_release_failed` |
-| **Impl target** | [pgsgamemory.py](./pgsgamemory.py) |
+| **Implementation** | [pgsgamemory.py](./pgsgamemory.py) |
 
 ---
 
@@ -272,7 +272,7 @@ Characters PG can not store (NUL, lone surrogates) are escaped in the error dump
 (`azos.utils.sanitize_storable_text`), so the text of an error can never make its release fail.
 
 **Oversized success result = permanent failure:** a `task_slice_release_success` whose `result` violates the 256 KB check
-(`chk_taskslice_result_maxsize`, compressed `pg_column_size`) is an implementation bug of the slice code, so retrying can not help:
+(`chk_taskslice_result_maxsize`: `pg_column_size` of the **uncompressed** `jsonb`, as the check runs before the value is compressed for storage) is an implementation bug of the slice code, so retrying can not help:
 the slice is set to `500` regardless of retries left (same release guard), `status_msg = 'result too large'`,
 `result = {"error": {...}, "snippet": "<first 1 KB> ... <last 1 KB>"}`, and the call raises `AzosError` 500. The slice executor
 logs it as CRITICAL with the task `ctag` as log `rel` and moves on. The task then fails by R-RUN-3 (autofail) or waits (manual).
@@ -349,7 +349,7 @@ UPDATE tbl_task SET ... WHERE gdid = :id AND status = :observed;   -- same trans
   same task the first commit wins and the other `UPDATE` matches 0 rows. Task statuses only move forward (0 → 100 → 120 → terminal,
   120 never back to 100), so an old observation can never match again (no ABA).
 - **Concurrent kill / bad request:** the stamp waits at most `statement_timeout` for their row lock, then its guard fails (no overwrite).
-- **Short transactions:** commit per batch/page; batch ≤ `tid.batch_size` tasks.
+- **Short transactions:** commit per batch/page; batch ≤ `tid_batch_size` tasks.
 - **Crash safety:** the TID keeps no state between runs; killed mid-batch ⇒ transaction rolls back, the mutex expires, the next run redoes it.
 - `statement_timeout` is set on TID transactions (default 10 s); it also bounds lock waits.
 
@@ -400,7 +400,8 @@ as historical evidence). Slice reaper (§5.3) **does** still process abandoned i
 cannot overwrite the newer attempt. 0 rows updated ⇒ log and drop.
 
 Both calls return the resulting slice status (`200`, `120` or `500`), or `None` when the release was not applied (stale attempt, or memory closed),
-so the executor logs the actual outcome (§9). When a retry after a transient DB error updates 0 rows, the slice is checked for this very release
+so the executor logs the actual outcome (§9). Transient DB errors (connection loss, server shutdown, a node read-only after failover, canceled query, too many connections) are retried within
+`acquired_task_release_budget` (§8). When a retry updates 0 rows, the slice is checked for this very release
 stamp (`run_count`, `status_utc`, `status_host`): if an earlier try did commit and only its response was lost, its status is returned, not `None`.
 
 ### 7.4 Absorbing slice states
@@ -442,12 +443,20 @@ SGA API method taking a `TaskSliceHandle`; never issued by the TID. Lets an admi
 | Key | Default | Meaning |
 |---|---|---|
 | `tid_lease_sec` | 60 | timeout of the TID sweep mutex `[sga, tid]` (§6.3), `60..3600`; only matters when the holder crashes |
-| `tid.batch_size` | 200 | tasks / reaped slices per transaction (`1..1000`) |
-| `tid.expiry_grace_sec` | 60 | `grace` of R-RUN-4 |
-| `slice.backoff_base_sec` / `slice.backoff_cap_sec` | 5 / 300 | back-off (§5.2) |
-| `tid.statement_timeout_ms` | 10000 | session timeouts |
+| `tid_batch_size` | 200 | tasks / reaped slices per transaction (`1..1000`) |
+| `tid_expiry_grace_sec` | 60 | `grace` of R-RUN-4 |
+| `slice_backoff_base_sec` / `slice_backoff_cap_sec` | 5 / 300 | back-off (§5.2); the cap is never below the base |
+| `tid_statement_timeout_ms` | 10000 | `statement_timeout` of TID transactions, min `100` |
 | `task_acquire_spread` | 4 | acquire spread window over best-priority tasks (§7.1), `1..16`, `1` = off |
 | `acquired_task_release_budget` | 100 | seconds a slice release retries transient DB errors (additive back-off 2, 4, 7, 7… s + jitter), `0` = no retries |
+
+| `ensure_task_invariants` | true | run the TID step in this process |
+| `drop_expired_mutexes` / `drop_expired_slots` | true | run the expired mutex / slot cleanup steps in this process |
+| `jitter_s` | 30 | the pause between daemon cycles is random in `5 .. 5 + jitter_s` seconds, `5..600` |
+| `max_step_failures` | 5 | consecutive temporary failures of a daemon step before its error is escalated, `1..100` |
+
+Out-of-range values are clamped. For numeric keys `0` means "not set" and yields the default, except `acquired_task_release_budget`
+where `0` is a valid value: e.g. to effectively turn the grace or the back-off off use a small value such as `0.001`.
 
 The cycle period is the SGA daemon cycle (`jitter_s`), shared by all daemon steps.
 
@@ -470,9 +479,7 @@ The cycle period is the SGA daemon cycle (`jitter_s`), shared by all daemon step
 1. ✅ (done in API) Releases take the `TaskAcquiredSlice` returned by acquire ([sgamemory.py](./sgamemory.py)); the release guard (§7.3) uses its `slice.run_count`, so `TaskSliceHandle` needs no `run_count`. The slice timeout is the task's `slice_timeout_sec` (`acquired.task.slice_timeout_sec`).
 2. ✅ (done in API stubs) New `TaskHandle`, `task_set_bad_request`, `task_kill` (§7.5); acquire/release docstrings updated to the contracts of §5.1, §7.1, §7.3.
 3. ✅ (done in DDL) `tbl_task.slice_timeout_sec` with check constraint; antecedent comment contradiction fixed; slice `120`/`500`/`run_count` semantics documented.
-4. ⏳ Implementation in [pgsgamemory.py](./pgsgamemory.py): acquire gating (§7.1), atomic release classification (§5.1), reaper (§5.3), task batch (§6), the two terminal calls (§7.5).
-5. ⏳ DBs created from the previous script version need: `ALTER TABLE tbl_task ADD COLUMN slice_timeout_sec int NOT NULL DEFAULT 900; ALTER TABLE tbl_task ADD CONSTRAINT chk_task_slice_timeout CHECK (slice_timeout_sec BETWEEN 1 AND 86400);`
-   (drop the `DEFAULT` afterwards if creators must always supply it).
+4. ✅ (done) Implementation in [pgsgamemory.py](./pgsgamemory.py): acquire gating (§7.1), atomic release classification (§5.1), reaper (§5.3), task batch (§6), the two terminal calls (§7.5).
 
 ---
 

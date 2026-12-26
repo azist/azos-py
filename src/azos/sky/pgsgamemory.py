@@ -445,7 +445,8 @@ def _split_acquired(row) -> TaskAcquiredSlice:
 def _is_transient_db_error(err: Exception) -> bool:
     """
     True for DB errors which may heal by retrying the same statement: connection loss/failure (08xxx), server
-    shutdown/switchover (57P01 admin, 57P02 crash, 57P03 cannot connect now), too many connections (53300) and
+    shutdown/switchover (57P01 admin, 57P02 crash, 57P03 cannot connect now), a node which is read-only after a failover
+    (25006), a query canceled by timeout or admin (57014), too many connections (53300) and
     network/connect timeouts (OSError incl. TimeoutError). Bad data, constraint violations, closed pool etc. are not transient
     """
     return isinstance(err, (
@@ -453,6 +454,8 @@ def _is_transient_db_error(err: Exception) -> bool:
         asyncpg.exceptions.AdminShutdownError,
         asyncpg.exceptions.CrashShutdownError,
         asyncpg.exceptions.CannotConnectNowError,
+        asyncpg.exceptions.ReadOnlySQLTransactionError,
+        asyncpg.exceptions.QueryCanceledError,
         asyncpg.exceptions.TooManyConnectionsError,
         OSError,
     ))
@@ -1256,7 +1259,7 @@ class PgSGAMemory(SGAMemory):
         """
         Executes a guarded slice release statement returning the resulting slice status, None = stale.
         Logs only retries and a dropped stale release (see below).
-        Transient DB errors (connection loss, failover/switchover, server shutdown, too many connections) are retried with
+        Transient DB errors (see `_is_transient_db_error`: connection loss, failover/switchover, server shutdown etc.) are retried with
         additive back-off (`RELEASE_RETRY_DELAYS_SEC` + jitter) within `acquired_task_release_budget` seconds, then the last
         error leaks. Retrying is idempotent: the release guard (status 100 AND run_count) turns a retry of an attempt which
         did commit (response lost) or which is no longer current into a no-op. The two are told apart by
@@ -1276,7 +1279,11 @@ class PgSGAMemory(SGAMemory):
             for attempt in count():
                 try:
                     async with pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
-                        status = await conn.fetchval(*stmt)
+                        try:
+                            status = await conn.fetchval(*stmt)
+                        except asyncpg.exceptions.ReadOnlySQLTransactionError:
+                            conn.terminate()  # connected to a demoted node: do not pool it, the retry must open a new connection
+                            raise
                         if status is None and attempt > 0:  # did an earlier try commit, with its response lost?
                             status = await conn.fetchval(*bind(SQL_TASK_SLICE_RELEASE_CONFIRM, **key))
                     break

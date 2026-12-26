@@ -5,6 +5,7 @@ by `retry_limit`, the release guard (status 100 AND run_count), oversized and in
 Copyright (C) 2020 - 2026 Azist, MIT License
 """
 
+from contextlib import asynccontextmanager
 import json
 import secrets
 
@@ -209,6 +210,38 @@ class TestPgSGAMemoryTaskRelease(PgSGAMemoryTestHarness):
                 mem._pgc = pgc
             expected = sz.SLICE_STATUS_SUCCEEDED if ok else sz.SLICE_STATUS_RETRYING
             assert got == (expected if applied else None)
+        self.run(body)
+
+
+    def test_release_read_only_node_01(self, monkeypatch):
+        """
+        Failover: the pooled connection leads to a node which became read-only. The release drops that connection (the pool
+        would hand it out again) and the retry succeeds on a new one
+        """
+        monkeypatch.setattr(pgm, "RELEASE_RETRY_DELAYS_SEC", (0.0,))
+        monkeypatch.setattr(pgm, "RELEASE_RETRY_JITTER_SEC", 0.0)
+
+        async def body(mem: PgSGAMemory):
+            await self.create_started(mem, slices=1)
+            acq = await self.acquire(mem)
+            pgc, pids = mem._pgc, []
+
+            class DemotedPgc:
+                """Makes the session of the first connection read-only"""
+                @asynccontextmanager
+                async def get_connection(self, name):
+                    async with pgc.get_connection(name) as conn:
+                        pids.append(await conn.fetchval("SELECT pg_backend_pid()"))
+                        if pids[-1] == pids[0]: await conn.execute("SET default_transaction_read_only = on")
+                        yield conn
+
+            mem._pgc = DemotedPgc()  # type: ignore[assignment]
+            try:
+                assert await mem.task_slice_release_success(acq, "ok", {"x": 1}) == sz.SLICE_STATUS_SUCCEEDED
+            finally:
+                mem._pgc = pgc
+            assert len(pids) == 2 and pids[0] != pids[1]
+            assert (await self.slice_row(mem, acq.slice.gdid))["result"] == {"x": 1}
         self.run(body)
 
 
