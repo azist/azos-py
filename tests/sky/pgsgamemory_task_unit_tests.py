@@ -297,6 +297,12 @@ def test_release_success_bad_result_fails_permanently_01(chassis, fake_clock):
     assert conn.calls == 2 and fake_clock["sleeps"] == []
 
 
+def test_release_lost_response_confirmed_01(chassis, fake_clock):
+    """A retry which updates 0 rows asks whether the earlier try did commit; the first try never does"""
+    conn, err = _release(chassis, [_lost(), None, 200])
+    assert err is None and conn.calls == 3 and conn.script == []
+
+
 def test_release_stale_is_silent_01(chassis, fake_clock):
     """0 rows (attempt no longer current) is logged and dropped, not raised"""
     conn, err = _release(chassis, [None])

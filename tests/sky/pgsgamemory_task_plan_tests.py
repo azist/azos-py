@@ -131,7 +131,7 @@ class TestPgSGAMemoryTaskPlan(PgSGAMemoryTestHarness):
         """
         async def body(mem: PgSGAMemory):
             for name in ("SQL_TASK_SLICE_RELEASE_SUCCESS", "SQL_TASK_SLICE_RELEASE_FAILED",
-                         "SQL_TASK_SLICE_RELEASE_FAILED_PERMANENTLY", "SQL_TASK_SLICE_RESET",
+                         "SQL_TASK_SLICE_RELEASE_FAILED_PERMANENTLY", "SQL_TASK_SLICE_RELEASE_CONFIRM", "SQL_TASK_SLICE_RESET",
                          "SQL_TASK_KILL", "SQL_TASK_SET_BAD_REQUEST", "SQL_TID_STAMP_TASK"):
                 nodes = await self.plan(mem, getattr(pgm, name), **PARAMS)
                 assert self.index_names(nodes), f"{name}: {self.show(nodes)}"

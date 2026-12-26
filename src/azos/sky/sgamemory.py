@@ -698,24 +698,28 @@ class SGAMemory(AsyncDaemon):
         """
 
     @abstractmethod
-    async def task_slice_release_failed(self, acquired: TaskAcquiredSlice, message: str, error: Exception) -> None:
+    async def task_slice_release_failed(self, acquired: TaskAcquiredSlice, message: str, error: Exception) -> int | None:
         """
         Releases the slice back to SGA and marks it as failed. The outcome is decided atomically: if retries remain
         (`run_count <= task.retry_limit`) the slice goes to RETRYING (120) and is re-acquirable after back-off,
         otherwise it goes to permanently FAILED (500). The task status is NOT set here - it is stamped
         asynchronously by the task invariant daemon.
         A release for an attempt that is no longer current (the slice was reaped as abandoned and re-acquired) is ignored.
+        Returns the resulting slice status: RETRYING (120) or FAILED (500), or None if the release was not applied (ignored as
+        above, or the memory is closed), so the slice executor can log the actual outcome.
         See memory.tasks.prd.md sections 5.1 and 7.3.
         """
 
     @abstractmethod
-    async def task_slice_release_success(self, acquired: TaskAcquiredSlice, message: str, result: dict | None) -> None:
+    async def task_slice_release_success(self, acquired: TaskAcquiredSlice, message: str, result: dict | None) -> int | None:
         """
         Releases the slice back to SGA and marks it as completed successfully, so that it can stop being considered
         for future work. The result is set on a slice level if any.
         A result which can not be stored (over the size limit, not JSON serializable, NaN, NUL or lone surrogate characters) is an
         implementation bug of the slice code: the slice is permanently FAILED (500) and `AzosError` 500 is raised.
         A release for an attempt that is no longer current is ignored (memory.tasks.prd.md section 7.3).
+        Returns the resulting slice status SUCCEEDED (200), or None if the release was not applied (ignored as above, or the
+        memory is closed): the result was then NOT stored.
         """
 
     @abstractmethod

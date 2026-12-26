@@ -358,6 +358,15 @@ WHERE
 RETURNING s."status"
 '''
 
+# Tells whether an earlier try of the same release did commit although its response was lost: the slice is still at this
+# attempt (`run_count`), is not in flight, and carries this very release stamp (`status_utc` = $now, `status_host`)
+SQL_TASK_SLICE_RELEASE_CONFIRM = f'''
+SELECT s."status" FROM tbl_taskslice s
+WHERE
+  (s."gdid" = $g_slice) AND (s."g_task" = $g_task) AND (s."run_count" = $run_count) AND
+  (s."status" <> {sz.SLICE_STATUS_RUNNING}) AND (s."status_utc" = $now) AND (s."status_host" = $host)
+'''
+
 # Task-level terminal call (memory.tasks.prd.md §7.5): changes only a non-terminal task, never overwrites a terminal one
 def _sql_task_terminate(status: int) -> str:
     return f'''
@@ -1183,26 +1192,26 @@ class PgSGAMemory(SGAMemory):
         return _split_acquired(row) if row is not None else None
 
     @override
-    async def task_slice_release_failed(self, acquired: TaskAcquiredSlice, message: str, error: Exception) -> None:
+    async def task_slice_release_failed(self, acquired: TaskAcquiredSlice, message: str, error: Exception) -> int | None:
         """
         Releases the acquired slice as failed: RETRYING (120) if retries remain, otherwise FAILED (500), decided atomically
         (memory.tasks.prd.md §5.1). The error is stored in the slice `result` as `{"error": dump_error_into_dict(error)}`
         (structured, full disclosure, size limited).
-        A release of an attempt which is no longer current is logged and dropped (§7.3).
+        Returns that status; a release of an attempt which is no longer current is logged and dropped returning None (§7.3).
         Unlike other calls this one does not require an active daemon (only a live connector), so that slices
         finishing during shutdown are not left to the abandoned slice reaper
         """
         if self._pgc is None:
-            return
+            return None
 
         result = {"error": dump_error_into_dict(error, dump_level=100) if error is not None else None}
-        await self._task_slice_release(SQL_TASK_SLICE_RELEASE_FAILED, acquired, message, result)
+        return await self._task_slice_release(SQL_TASK_SLICE_RELEASE_FAILED, acquired, message, result)
 
     @override
-    async def task_slice_release_success(self, acquired: TaskAcquiredSlice, message: str, result: dict | None) -> None:
+    async def task_slice_release_success(self, acquired: TaskAcquiredSlice, message: str, result: dict | None) -> int | None:
         """
-        Releases the acquired slice as SUCCEEDED (200, final) storing optional `result`.
-        A release of an attempt which is no longer current is logged and dropped (memory.tasks.prd.md §7.3).
+        Releases the acquired slice as SUCCEEDED (200, final) storing optional `result`, returns that status.
+        A release of an attempt which is no longer current is logged and dropped returning None (memory.tasks.prd.md §7.3).
         Unlike other calls this one does not require an active daemon (only a live connector), so that slices
         finishing during shutdown are not left to the abandoned slice reaper.
 
@@ -1219,10 +1228,10 @@ class PgSGAMemory(SGAMemory):
                                     "error": dump_error_into_dict(err)})
         """
         if self._pgc is None:
-            return
+            return None
 
         try:
-            await self._task_slice_release(SQL_TASK_SLICE_RELEASE_SUCCESS, acquired, message, result)
+            return await self._task_slice_release(SQL_TASK_SLICE_RELEASE_SUCCESS, acquired, message, result)
         except AzosError as err:
             if err.src != 400 or result is None: raise  # not a data error, or the result is not to blame
 
@@ -1235,26 +1244,29 @@ class PgSGAMemory(SGAMemory):
                         f"{'is over the size limit' if too_large else 'can not be stored'}: slice FAILED permanently",
                 topic="sgamemory", frm="task_slice_release_success", src=500)
             fail.__cause__ = cause
-            await self._task_slice_release(SQL_TASK_SLICE_RELEASE_FAILED_PERMANENTLY, acquired,
-                                           "result too large" if too_large else "invalid result",
-                                           {"error": dump_error_into_dict(fail, dump_level=100), "snippet": _result_snippet(result)})
+            status = await self._task_slice_release(
+                SQL_TASK_SLICE_RELEASE_FAILED_PERMANENTLY, acquired, "result too large" if too_large else "invalid result",
+                {"error": dump_error_into_dict(fail, dump_level=100), "snippet": _result_snippet(result)})
+            if status is None: return None  # stale: the slice was not failed by this call
             raise fail from cause
 
-    async def _task_slice_release(self, sql: str, acquired: TaskAcquiredSlice, message: str, result: dict | None) -> None:
+    async def _task_slice_release(self, sql: str, acquired: TaskAcquiredSlice, message: str, result: dict | None) -> int | None:
         """
-        Executes a guarded slice release statement; logs only retries and a dropped stale release (see below).
+        Executes a guarded slice release statement returning the resulting slice status, None = stale.
+        Logs only retries and a dropped stale release (see below).
         Transient DB errors (connection loss, failover/switchover, server shutdown, too many connections) are retried with
         additive back-off (`RELEASE_RETRY_DELAYS_SEC` + jitter) within `acquired_task_release_budget` seconds, then the last
         error leaks. Retrying is idempotent: the release guard (status 100 AND run_count) turns a retry of an attempt which
-        did commit (response lost) or which is no longer current into a no-op (logged as stale release)
+        did commit (response lost) or which is no longer current into a no-op. The two are told apart by
+        `SQL_TASK_SLICE_RELEASE_CONFIRM`: the former returns its committed status, the latter is logged as stale release.
+        (A committed 120 which was already re-acquired by then is reported as stale)
         """
         pgc = self._pgc
         assert pgc is not None
         slc = acquired.slice
-        stmt = bind(
-            sql, g_slice=slc.gdid, g_task=slc.g_task, run_count=slc.run_count,
-            now=Ambient.utc_now(), host=self.chassis.host[:sz.HOST_MAX_LEN],  # `now` = completion time, kept across retries
-            msg=_status_msg(message), result=result)
+        key = dict(g_slice=slc.gdid, g_task=slc.g_task, run_count=slc.run_count,
+                   now=Ambient.utc_now(), host=self.chassis.host[:sz.HOST_MAX_LEN])  # `now` = completion time, kept across retries
+        stmt = bind(sql, **key, msg=_status_msg(message), result=result)
 
         status = None
         started = monotonic()
@@ -1263,6 +1275,8 @@ class PgSGAMemory(SGAMemory):
                 try:
                     async with pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
                         status = await conn.fetchval(*stmt)
+                        if status is None and attempt > 0:  # did an earlier try commit, with its response lost?
+                            status = await conn.fetchval(*bind(SQL_TASK_SLICE_RELEASE_CONFIRM, **key))
                     break
                 except Exception as err:
                     if not _is_transient_db_error(err): raise
@@ -1277,6 +1291,7 @@ class PgSGAMemory(SGAMemory):
         if status is None:
             self._log.warning(f"Dropped stale release of slice {slc.gdid} run #{slc.run_count} of task {slc.g_task} "
                               f"ctag={slc.ctag}: the attempt is no longer current")
+        return status
 
     @override
     async def task_set_bad_request(self, handle: TaskHandle, message: str, data: dict | None = None) -> bool:

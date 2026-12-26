@@ -13,6 +13,7 @@ import pytest
 
 import azos.sky.constraints as sz
 from azos.exceptions import AzosError, dump_error_into_dict
+import azos.sky.pgsgamemory as pgm
 from azos.sky.pgsgamemory import PgSGAMemory
 
 from pgsgamemory_harness import PgSGAMemoryTestHarness
@@ -134,6 +135,80 @@ class TestPgSGAMemoryTaskRelease(PgSGAMemoryTestHarness):
             assert (await self.slice_row(mem, acq.slice.gdid))["status"] == 200
             await self.tid(mem)
             assert await self.task_status(mem, h.g_task) == sz.TASK_STATUS_KILLED
+        self.run(body)
+
+
+    def test_release_returns_status_01(self):
+        """Release returns the resulting slice status (200/120/500), or None when it is dropped as stale"""
+        async def body(mem: PgSGAMemory):
+            await self.create_started(mem, slices=2, retry_limit=1)
+            a, b = await self.acquire(mem), await self.acquire(mem)
+            assert await mem.task_slice_release_success(a, "ok", {"x": 1}) == sz.SLICE_STATUS_SUCCEEDED
+            assert await mem.task_slice_release_success(a, "again", {"x": 2}) is None
+            assert await mem.task_slice_release_failed(b, "f1", RuntimeError("x")) == sz.SLICE_STATUS_RETRYING
+            assert await mem.task_slice_release_failed(b, "again", RuntimeError("x")) is None
+            with self.clock_shift(600):
+                b2 = await self.acquire(mem)
+                assert b2 is not None and b2.slice.gdid == b.slice.gdid
+                assert await mem.task_slice_release_success(b, "late", None) is None  # superseded by b2
+                assert await mem.task_slice_release_failed(b2, "f2", RuntimeError("x")) == sz.SLICE_STATUS_FAILED
+        self.run(body)
+
+
+    def test_release_invalid_result_stale_01(self):
+        """An unserializable result of a stale attempt is dropped (None), it does not claim that the slice was failed"""
+        async def body(mem: PgSGAMemory):
+            await self.create_started(mem, slices=1)
+            acq = await self.acquire(mem)
+            await mem.task_slice_release_success(acq, "ok", {"x": 1})
+            assert await mem.task_slice_release_success(acq, "bad", {"v": {1}}) is None
+            assert (await self.slice_row(mem, acq.slice.gdid))["result"] == {"x": 1}
+        self.run(body)
+
+
+    @pytest.mark.parametrize("applied", [True, False], ids=["committed", "stale"])
+    @pytest.mark.parametrize("ok", [True, False], ids=["success", "failed"])
+    def test_release_lost_response_01(self, monkeypatch, ok, applied):
+        """
+        The first try loses its connection. When it had committed, the retry returns the committed status; when somebody else
+        had ended the attempt instead (the reaper), the retry returns None
+        """
+        monkeypatch.setattr(pgm, "RELEASE_RETRY_DELAYS_SEC", (0.0,))
+        monkeypatch.setattr(pgm, "RELEASE_RETRY_JITTER_SEC", 0.0)
+
+        async def body(mem: PgSGAMemory):
+            await self.create_started(mem, slices=1, retry_limit=1)
+            acq = await self.acquire(mem)
+            pgc = mem._pgc
+
+            async def reap():
+                with self.clock_shift(61):
+                    assert await mem._tid_reap_slices() == 1
+
+            class LossyPgc:
+                """Loses the connection of the first use: after the statement committed, or before it while the slice is reaped"""
+                uses = 0
+                def get_connection(self, name):
+                    self.uses += 1
+                    return pgc.get_connection(name) if self.uses > 1 else self
+                async def __aenter__(self): return self
+                async def __aexit__(self, *a): return False
+                async def fetchval(self, *stmt):
+                    if applied:
+                        async with pgc.get_connection(pgm.SGA_MEMORY_POOL_NAME) as conn:
+                            assert await conn.fetchval(*stmt) is not None
+                    else:
+                        await reap()
+                    raise asyncpg.exceptions.ConnectionDoesNotExistError("lost")
+
+            mem._pgc = LossyPgc()  # type: ignore[assignment]
+            try:
+                got = await (mem.task_slice_release_success(acq, "ok", {"x": 1}) if ok else
+                             mem.task_slice_release_failed(acq, "f", RuntimeError("x")))
+            finally:
+                mem._pgc = pgc
+            expected = sz.SLICE_STATUS_SUCCEEDED if ok else sz.SLICE_STATUS_RETRYING
+            assert got == (expected if applied else None)
         self.run(body)
 
 

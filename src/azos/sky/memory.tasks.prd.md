@@ -399,6 +399,10 @@ as historical evidence). Slice reaper (§5.3) **does** still process abandoned i
 (the release takes the `TaskAcquiredSlice` returned by acquire, whose `slice.run_count` is the attempt it acquired, see §10) so that a worker whose slice was reaped & re-acquired
 cannot overwrite the newer attempt. 0 rows updated ⇒ log and drop.
 
+Both calls return the resulting slice status (`200`, `120` or `500`), or `None` when the release was not applied (stale attempt, or memory closed),
+so the executor logs the actual outcome (§9). When a retry after a transient DB error updates 0 rows, the slice is checked for this very release
+stamp (`run_count`, `status_utc`, `status_host`): if an earlier try did commit and only its response was lost, its status is returned, not `None`.
+
 ### 7.4 Absorbing slice states
 Nothing in the memory layer moves a slice out of `200`, nor out of `500` except `task_slice_reset` (§7.6), which is limited to MANUAL
 tasks that are still running. Resetting a slice of a terminal task would need its task reset too, and terminal task states stay absorbing for
