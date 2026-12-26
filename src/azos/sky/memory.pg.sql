@@ -159,7 +159,9 @@ comment on column tbl_slot."value"       is 'Value for the key in the namespace'
 create table tbl_task
 (
     "gdid"        bigint         not null, -- Task unique ID
-    "ctag"        uuid           not null, -- Task correlation tag used for logging and tracing
+    "ctag"        uuid           not null, -- Task correlation tag used for logging and tracing. Supplied by the task creator and UNIQUE, so it is also
+                                           -- the idempotency key of task creation: repeating a create call with the same ctag fails instead of
+                                           -- creating a duplicate task. The task is still identified by gdid everywhere else
     "title"       varchar(64)    not null, -- Task title used for admin/UI
     "app"         varchar(32)    not null, -- Application id to execute
     "cmp"         varchar(128)   not null, -- Application component within application to execute
@@ -178,7 +180,8 @@ create table tbl_task
                                            -- A slice that stays in status 100 longer than this since start_utc is considered abandoned by a dead worker
                                            -- and is failed/retried by the system. Slices have no heartbeat so this must be the max legitimate slice runtime
 
-    "g_antecedent"   bigint,               -- Optional task which acts as a guard that prevents execution of this one until it is completed (any terminal status).
+    "g_antecedent"   bigint,               -- Optional task which acts as a guard that prevents execution of this one until it is completed (any terminal status)
+                                           -- and none of its slices are still being executed (status 100).
                                            -- This task will start execution when SD/ED allows AND the antecedent task is completed in an acceptable way (see below).
                                            -- If antecedent task is deleted then this task will not execute and becomes stale (600)
     "antecedent_success" boolean not null, -- True then only antecedent success (200) allows this task to run,
@@ -225,6 +228,7 @@ create table tbl_task
     "crt_origin"  bigint         not null, -- Cloud origin where task was created (datacenter id)
 
     constraint "pk_task" primary key ("gdid"),
+    constraint "uk_task_ctag" unique ("ctag"), -- Creation idempotency; its index also serves finding by correlation tag/logging
     constraint "chk_task_slice_timeout" check ("slice_timeout_sec" between 1 and 86400),
     -- On purpose no g_antecedent FK constraint, for simplicity and because the antecedent task may be deleted
     -- and we still want to keep this task
@@ -244,9 +248,6 @@ create index "idx_task_status" on "tbl_task" ("status", "app", "cmp");
 
 -- Index on date for point in time queries: find all tasks that are active at a given point in time for app/cmp
 create index "idx_task_dtappcmp_utc" on "tbl_task" ("ed_utc", "sd_utc", "app", "cmp");
-
--- Find by correlation tag/logging
-create index "idx_task_ctag" on "tbl_task" ("ctag");
 
 -- Index on Target_id
 create index "idx_task_target_id" on "tbl_task" ("target_id");

@@ -2,11 +2,11 @@
 
 | | |
 |---|---|
-| **Status** | Draft v2 — open questions resolved (§12/§13); ready for implementation |
+| **Status** | v2 — implemented; decisions in §12 |
 | **Area** | `azos.sky` — SGA Distributed Memory, Task layer |
 | **Source of truth (schema)** | [memory.pg.sql](./memory.pg.sql) — `tbl_task`, `tbl_taskslice` |
 | **API surface** | [sgamemory.py](./sgamemory.py) — `task_slice_acquire`, `task_slice_release_success`, `task_slice_release_failed` |
-| **Impl target** | [pgsgamemory.py](./pgsgamemory.py) |
+| **Implementation** | [pgsgamemory.py](./pgsgamemory.py) |
 
 ---
 
@@ -19,7 +19,8 @@ inspects slices and *stamps* (`UPDATE`s) the `status` of `tbl_task` so that it i
 (SLA: minutes).
 
 This document extracts the rules, derived from `status` / date columns of **both** tables, that the TID must enforce, and the
-concurrency contract (`FOR UPDATE SKIP LOCKED`, no mutexes, no advisory locks, no `tbl_mutex`) that makes the TID and workers safe to run in many instances concurrently.
+concurrency contract (lock-free task reads guarded by the observed status, `FOR UPDATE SKIP LOCKED` on slices, one advisory SGA mutex
+that keeps the sweep to one process at a time) that makes the TID and workers safe to run in many instances concurrently.
 
 While we could use some storage-specific functionality like `NOTIFY` in PgSQL, we want to keep our logical solution
 storage-agnostic so we could implement task memory in a polyglot style in future.
@@ -30,7 +31,8 @@ storage-agnostic so we could implement task memory in a polyglot style in future
 
 - G1. Define a **deterministic, total** function: *(task row, slice rows, antecedent row, now) → target task status*.
 - G2. TID is **idempotent**, **restartable**, and safe to run as N parallel instances.
-- G3. No mutex / lock service; coordination only via row locks with `SKIP LOCKED`.
+- G3. Correctness never depends on a mutex / lock service: it comes from guarded `UPDATE`s and slice row locks with `SKIP LOCKED`.
+  The TID sweep mutex (§6.3) only saves work (one sweeping process at a time); losing it is harmless.
 - G4. TID never blocks, and is never blocked by, slice workers.
 - G5. Terminal task states are **absorbing**: once stamped, the TID never changes them.
 
@@ -38,9 +40,9 @@ storage-agnostic so we could implement task memory in a polyglot style in future
 
 - Slice execution, scheduling fairness (`nice`) and the worker acquire algorithm beyond the contract in §7.
 - Purging/retention of terminal tasks and slices.
-- Admin UX for kill / manual stop / slice reset (only their *interaction* with the TID is specified).
+- Admin UX for kill / manual stop / slice reset (only the memory calls `task_kill` and `task_slice_reset` (§7.6) and their *interaction* with the TID are specified).
 - Returning a task result (a task has none by design).
-- New columns or DDL changes beyond the partial indexes of §6.2 / §5.3 / §7.1 (`idx_task_active`, `idx_task_runq`, `idx_taskslice_pending`, `idx_taskslice_inflight`). `memory.pg.sql` states DBAs must not alter it.
+- New columns or DDL changes beyond `uk_task_ctag` (§5.4) and the partial indexes of §6.2 / §5.3 / §7.1 (`idx_task_active`, `idx_task_runq`, `idx_taskslice_pending`, `idx_taskslice_inflight`). `memory.pg.sql` states DBAs must not alter it.
 
 ---
 
@@ -69,9 +71,9 @@ storage-agnostic so we could implement task memory in a polyglot style in future
 | 100 | RUNNING | in-flight | acquired by a worker |
 | 120 | RETRYING | waiting | failed, retries remain, waiting for back-off then re-acquire |
 | 200 | SUCCEEDED | **terminal** | |
-| 500 | FAILED | **terminal** | permanent: retries exhausted |
+| 500 | FAILED | **terminal** | permanent: retries exhausted. Sole exit: admin `task_slice_reset` of a MANUAL task (§7.6) |
 
-Slice `200` and `500` are **absorbing** (see §7.4). This property is what makes lock-free evaluation safe.
+Slice `200` and `500` are **absorbing** (see §7.4), except the admin reset of a MANUAL task's `500` (§7.6). This property is what makes lock-free evaluation safe.
 
 ### 2.3 Derived slice aggregates
 
@@ -160,13 +162,18 @@ Evaluate in order; first match wins:
 | **R-NEW-2** | `now >= ed_utc` | **600** | `expired before start` |
 | **R-NEW-3** | `g_antecedent IS NOT NULL` **and** antecedent row **does not exist** | **600** | `antecedent missing` |
 | **R-NEW-4** | antecedent exists, is **terminal**, and outcome not acceptable (§4.3) | **600** | `antecedent outcome` |
-| **R-NEW-5** | antecedent exists and is **non-terminal** | *stay 0* | — |
+| **R-NEW-5** | antecedent exists and is **non-terminal**, or is terminal but still has slices **in flight** (status `100`) | *stay 0* | — |
 | **R-NEW-6** | `now < sd_utc` | *stay 0* | — |
 | **R-NEW-7** | otherwise (`sd_utc <= now < ed_utc`, antecedent absent or acceptable, `N > 0`) | **100** | `started` |
 
 Notes:
 - `0 → 100` is the **gate** that makes slices acquirable (§7.1). The first slice may therefore wait up to one TID cycle after `sd_utc`.
 - The antecedent is consulted **only** while the task is `0`. Once `100`, later changes to / deletion of the antecedent are ignored.
+- **In-flight slices of a terminal antecedent (R-NEW-5).** Autofail (500), kill (550) and bad request (400) make the antecedent terminal while
+  workers may still execute its other slices (§7.2). The dependent task waits until none is in `100`, so the two never run side by side.
+  Only `100` counts: slices left in `0`/`120` by a terminal task are never acquired again (§7.1), waiting on them would last until `ed_utc`.
+  The wait is bounded by the antecedent's `slice_timeout_sec` (the reaper also processes slices of terminal tasks) and by the task's own `ed_utc`
+  (R-NEW-2). An unacceptable outcome (R-NEW-4) is stamped at once, without waiting.
 - A task cannot jump `0 → 200/500` directly; it passes through `100` first (slices must have *really* run).
 - Self-reference or cycles in `g_antecedent` never become eligible; they resolve by R-NEW-2 at `ed_utc`. No cycle detection required.
 
@@ -190,6 +197,7 @@ Notes:
   `F` counts only *permanent* slice failures (retries exhausted, §2.2); a slice in `120` is **not** a failure yet.
 - **mode = 100 (manual)**: R-RUN-3 never applies. With `F > 0` the task can never reach 200, and per R-RUN-4 (`F = 0` clause) it also doesn't go stale:
   it stays in `120` until an admin stops it (`task_kill`, 550) — consistent with the DDL: *"will stay in running state until admin manually stops it or it succeeds"*.
+  Such tasks are **stuck by design** (no auto-expiry; the admin UI highlights them). The admin either reruns failed slices (`task_slice_reset`, §7.6) or kills the task.
 - **120 is sticky** (R-RUN-5): `RC > 1` stays true forever after the first re-execution, so the indicator is stable & deterministic and never flaps back to 100.
 - **`ed_utc` for a running task** gates only *new work* (§7.1). In-flight slices (`X > 0`) are allowed to finish; R-RUN-4 fires only when nothing is in flight.
   `grace` (config, default 60 s) absorbs the race between an acquire that began before `ed_utc` and the TID snapshot.
@@ -207,6 +215,8 @@ Let `A` = antecedent status:
 | `550, 600` | reject → 600 | **accept** |
 | row missing | reject → 600 | reject → 600 |
 
+**accept** additionally requires that the antecedent has no slices in flight (status `100`), otherwise wait (R-NEW-5).
+
 (`antecedent_success = false` means *"run after the antecedent completes, whatever the outcome"*; hence 200 is accepted too.
 Any terminal non-200 status — the whole `4xx/5xx/6xx` family — counts as a failure that is acceptable when `antecedent_success = false`.)
 
@@ -222,6 +232,8 @@ Any terminal non-200 status — the whole `4xx/5xx/6xx` family — counts as a f
 | 6 | 0 | – | 3 | 0 | 0 | 0 | 0 | 3 | 0 | in window | antecedent deleted | 600 |
 | 7 | 0 | – | 3 | 0 | 0 | 0 | 0 | 3 | 0 | in window | ant. 500, `success=true` | 600 |
 | 8 | 0 | – | 3 | 0 | 0 | 0 | 0 | 3 | 0 | in window | ant. 500, `success=false` | 100 |
+| 8a | 0 | – | 3 | 0 | 0 | 0 | 0 | 3 | 0 | in window | ant. 500 with a slice in `100`, `success=false` | stay 0 |
+| 8b | 0 | – | 3 | 0 | 0 | 0 | 0 | 3 | 0 | in window | ant. 500 with a slice in `120`, none in `100`, `success=false` | 100 |
 | 9 | 100 | 0 | 3 | 1 | 0 | 0 | 1 | 1 | 1 | in window | – | stay 100 |
 | 10 | 100 | 0 | 3 | 3 | 0 | 0 | 0 | 0 | 1 | in window | – | 200 |
 | 11 | 100 | 0 | 3 | 2 | 0 | 1 | 0 | 0 | 2 | in window | – | 120 |
@@ -252,6 +264,21 @@ otherwise                 → status 500 (FAILED)     -- exhausted, permanent
 `retry_limit = 0` ⇒ first failure is permanent. Sets `status_utc = now`, `status_host`, `status_msg`, `result` = error.
 Consequence: slice `500` is **always final**; the TID never has to compare `run_count` with `retry_limit`.
 
+**Error results are structured and size limited:** `result = {"error": dump_error_into_dict(error, dump_level=100)}`
+(`azos.exceptions`): type, message, the frame that threw, stack trace text, cause chain and exception group items, a JSON-ready
+DAG of ~8 KB max; oversized stack traces are cut into `start ... end` snippets first. The reaper stores
+`{"error": {"type": "SliceTimeout", "msg": "abandoned: slice timeout"}}`.
+Characters PG can not store (NUL, lone surrogates) are escaped in the error dump and in every caller-supplied `status_msg`
+(`azos.utils.sanitize_storable_text`), so the text of an error can never make its release fail.
+
+**Oversized success result = permanent failure:** a `task_slice_release_success` whose `result` violates the 256 KB check
+(`chk_taskslice_result_maxsize`: `pg_column_size` of the **uncompressed** `jsonb`, as the check runs before the value is compressed for storage) is an implementation bug of the slice code, so retrying can not help:
+the slice is set to `500` regardless of retries left (same release guard), `status_msg = 'result too large'`,
+`result = {"error": {...}, "snippet": "<first 1 KB> ... <last 1 KB>"}`, and the call raises `AzosError` 500. The slice executor
+logs it as CRITICAL with the task `ctag` as log `rel` and moves on. The task then fails by R-RUN-3 (autofail) or waits (manual).
+A `result` which can not be stored for another reason (not JSON serializable, `NaN`/`Infinity`, NUL or lone surrogate characters) is
+handled the same way with `status_msg = 'invalid result'`. Results are never sanitized silently: slice code cleans raw text itself.
+
 ### 5.2 Back-off (acquire side)
 A slice in `120` is acquirable only when `now >= status_utc + backoff(run_count)`.
 `backoff(n) = min(cap, base * 2^(n-1))` + jitter. Defaults: `base = 5 s`, `cap = 300 s`, jitter ±20 %. Config-driven (confirmed, D12).
@@ -271,49 +298,70 @@ Task row **and all its slices** are inserted in **one transaction**. Slice initi
 The task row carries `slice_timeout_sec` (`1..86400`, `NOT NULL`), supplied by the creator.
 Hence R-NEW-1 can only legitimately fire on a malformed/foreign-inserted task.
 
+**Idempotent creation:** the caller supplies `TaskCreateArgs.ctag` (non-zero UUID), which is unique (`uk_task_ctag`). Creating a task with an existing
+`ctag` creates nothing and raises `AzosError` `409`; the existing task is not returned (it may be looked up with `task_list` by `ctag`).
+A create whose outcome is unknown (lost DB connection) is therefore safe to repeat with the **same** `ctag`: it either creates the task, or fails with `409`
+as the first call did commit. Rules for callers:
+- generate the `ctag` once, before the first attempt, never inside the retry loop;
+- a caller which may crash and restart saves it first or derives it (e.g. `uuid5` of file id **and run number**: a rerun of a failed task is a new task);
+- the protection lasts as long as the task row (a purged `ctag` may be used again).
+
+`ctag` is a key only here: all other calls identify the task by `g_task`.
+
 ---
 
 ## 6. TID algorithm & concurrency
 
 ### 6.1 Cycle
-Each cycle (period default 15 s; jittered ±20 %), per TID instance:
+Every process runs `ensure_task_invariants` on its daemon cycle (jittered). Each run:
 
-1. **Phase 1 – slice reaper** (§5.3), one bounded batch.
-2. **Phase 2 – task stamping**, one keyset page of `batch_size` tasks (§6.2).
+1. Takes the SGA mutex `[sga, tid]` (`mutex_set`, timeout `tid_lease_sec`). If another process holds it (429) the run does nothing.
+2. **Phase 1 – slice reaper** (§5.3), batch by batch until a short batch.
+3. **Phase 2 – task stamping**, a **full sweep** of all live tasks page by page (§6.2) until a short page.
+4. Releases the mutex in `finally` (also when the sweep fails or is ended early by shutdown: `mutex_release` works while the daemon is stopping).
 
-No looping within a cycle and no cycle time budget: the daemon loop is the loop and the keyset cursor carries over between cycles,
-so a full sweep of live tasks takes ~`ceil(live tasks / batch_size)` cycles. Status latency is acceptable by design (eventual consistency);
-raise `batch_size` for large live task counts. Each cycle is two short transactions, so other daemon steps are never delayed and stop is prompt.
+Every batch/page is its own short transaction, so an aborted sweep is safe and the next run redoes it from the start. The run checks
+for shutdown between batches/pages, so stop is prompt.
+
+Sizing: the system is built for ~1K (designed headroom 50K) live slices, ~10 slices per task, so a full sweep is a few pages and
+takes well under a second. Status latency ≈ one daemon cycle (eventual consistency, not real time).
 
 ### 6.2 Task batch selection — keyset, not `ORDER BY status_utc`
 Rule R-G3 means unchanged waiting tasks keep an old `status_utc`; ordering by it with `LIMIT` would **starve** newer tasks behind permanently
 waiting ones. Therefore:
 
 - Page by primary key: `WHERE gdid > :cursor AND status IN (0,100,120) ORDER BY gdid LIMIT :batch`.
-- Cursor is TID-instance-local memory; wraps to `0` after an empty page. Start of day / restart ⇒ cursor `0`.
+- The cursor is local to one sweep: it starts at `0` and the sweep ends at the first page shorter than `batch_size`. No state is kept between runs.
 - Served by the partial index `idx_task_active (gdid) WHERE status IN (0,100,120)`: walks only live tasks, never the terminal history.
 
-### 6.3 Locking contract (**no mutex**)
+### 6.3 Locking contract
 
 ```sql
 -- non-normative shape
-SELECT gdid FROM tbl_task
+SELECT ... FROM tbl_task                    -- plain read, NO row locks
  WHERE gdid > :cursor AND status IN (0,100,120)
- ORDER BY gdid LIMIT :batch
-   FOR UPDATE SKIP LOCKED;     -- rows locked by another TID are skipped, not waited for
--- evaluate rules in SQL (lateral aggregate over slices) or in Python
--- UPDATE tbl_task SET ... WHERE gdid = :id AND status = :observed;   -- same transaction
+ ORDER BY gdid LIMIT :batch;
+-- evaluate rules in Python (lateral aggregate over slices read in the same SELECT)
+UPDATE tbl_task SET ... WHERE gdid = :id AND status = :observed;   -- same transaction, only for tasks that change
 ```
 
-- **Locks taken by TID:** row lock on the `tbl_task` rows it is evaluating. **Never** on slices, never advisory locks, never `tbl_mutex`.
+- **Sweep mutex:** at most one process sweeps at a time (SGA mutex `[sga, tid]`, released right after the sweep; its timeout
+  `tid_lease_sec` ≥ 60 s only frees it when the holder crashes). `tbl_mutex` is UNLOGGED: taking/releasing it writes no WAL.
+  The mutex is **advisory**: correctness never depends on it (see "Overlapping sweeps").
+- **Locks taken by TID:** none on task reads. The guarded `UPDATE` locks only the rows it changes. Phase 1 locks slice rows it reaps with
+  `FOR UPDATE SKIP LOCKED`. Never advisory locks.
+- **No WAL for unchanged tasks:** with no `SELECT ... FOR UPDATE`, a task that needs no change is only read.
 - **Slice read:** plain `SELECT` aggregate under `READ COMMITTED` (statement-level snapshot). No `FOR SHARE`/`FOR UPDATE` on slices.
 - **Locks taken by workers:** row lock on **slice** rows only (`FOR UPDATE SKIP LOCKED` in acquire). Workers read `tbl_task` without locking.
-- **Deadlock freedom:** TID and workers never hold row locks in the same table; slice updates don't change `g_task`, so FK checks
-  take no conflicting lock on the parent task row (`FOR NO KEY UPDATE` by TID vs `KEY SHARE` of FK are compatible).
-- **Multiple TIDs:** safe. A locked task is skipped and is picked up by the next cycle. Two TIDs can never stamp the same task concurrently.
-- **Short transactions:** commit per batch; batch ≤ 200 tasks (config).
-- **Crash safety:** TID holds no state beyond the cursor; killed mid-batch ⇒ transaction rolls back, next cycle redoes it.
-- `statement_timeout` / `lock_timeout` should be set on TID sessions as defense in depth (default 10 s).
+- **Deadlock freedom:** a stamp `UPDATE` locks one task row and changes no key, so it does not conflict with FK `KEY SHARE` locks of slice
+  writes; TID and workers never lock rows of the same table in opposite orders.
+- **Overlapping sweeps** (lost mutex on failover, or tests): safe. Each stamp is guarded by `status = :observed`; of two sweeps deciding the
+  same task the first commit wins and the other `UPDATE` matches 0 rows. Task statuses only move forward (0 → 100 → 120 → terminal,
+  120 never back to 100), so an old observation can never match again (no ABA).
+- **Concurrent kill / bad request:** the stamp waits at most `statement_timeout` for their row lock, then its guard fails (no overwrite).
+- **Short transactions:** commit per batch/page; batch ≤ `tid_batch_size` tasks.
+- **Crash safety:** the TID keeps no state between runs; killed mid-batch ⇒ transaction rolls back, the mutex expires, the next run redoes it.
+- `statement_timeout` is set on TID transactions (default 10 s); it also bounds lock waits.
 
 ### 6.4 Why lock-free slice reading is sound (monotonic-fact argument)
 Every transition the TID *acts on* is based on a fact that can never be undone by workers after the snapshot:
@@ -324,6 +372,7 @@ Every transition the TID *acts on* is based on a fact that can never be undone b
 | 500 | `F > 0` | slice 500 is absorbing |
 | 120 | `R > 0` / `F > 0` / `RC > 1` | `RC` only grows; 120/500 are sticky facts at the task level |
 | 100 → … | task status | guarded by `AND status = :observed` |
+| 0 → 100 after a terminal antecedent | antecedent terminal and none of its slices in `100` | acquire is gated by task status (§7.1). An acquire committing within milliseconds of the terminal stamp may be missed: accepted |
 | 600 expiry | `X = 0` past `ed+grace` | acquire is gated by `now < ed` (§7.1); `grace` covers in-flight acquire commit |
 
 Decisions on *transient* facts (`C`, `X`, `R` counts alone) only produce **no-ops or waits**, never terminal stamps (except R-RUN-4, protected by grace).
@@ -348,6 +397,8 @@ only when the planner can *prove* the query predicate implies the index predicat
 because asyncpg prepared statements may run with a generic plan built before parameter values are known, which silently degrades
 to a full scan of `tbl_taskslice`. Bind only true variables (`$now`, `$app`, `$cmp`, `$batch`, ids). The same rule applies to task status
 predicates against `idx_task_active` (`WHERE "status" IN (0, 100, 120)`), and for consistency to release (§7.3) and all other task/slice SQL.
+*Exception:* the TID stamp (`SQL_TID_STAMP_TASK`) binds the new status and the observed-status guard (`"status" = $observed`) because
+both are computed per task at run time; the row is found by primary key (`gdid`), so no partial index is involved.
 
 ### 7.2 Task terminal ⇒ slices frozen
 Once a task is terminal (incl. 400/550) acquire never picks its slices (7.1). The TID does **not** cascade statuses to leftover slices (they remain `0/120/100`
@@ -358,9 +409,15 @@ as historical evidence). Slice reaper (§5.3) **does** still process abandoned i
 (the release takes the `TaskAcquiredSlice` returned by acquire, whose `slice.run_count` is the attempt it acquired, see §10) so that a worker whose slice was reaped & re-acquired
 cannot overwrite the newer attempt. 0 rows updated ⇒ log and drop.
 
+Both calls return the resulting slice status (`200`, `120` or `500`), or `None` when the release was not applied (stale attempt, or memory closed),
+so the executor logs the actual outcome (§9). Transient DB errors (connection loss, server shutdown, a node read-only after failover, canceled query, too many connections) are retried within
+`acquired_task_release_budget` (§8). When a retry updates 0 rows, the slice is checked for this very release
+stamp (`run_count`, `status_utc`, `status_host`): if an earlier try did commit and only its response was lost, its status is returned, not `None`.
+
 ### 7.4 Absorbing slice states
-Nothing in the memory layer moves a slice out of `200`/`500`. A future admin "reset slice" feature would necessarily also reset its task, and
-terminal task states stay absorbing for the TID (R-G1); such a feature must create a **new** task. (Out of scope; noted to protect the invariant.)
+Nothing in the memory layer moves a slice out of `200`, nor out of `500` except `task_slice_reset` (§7.6), which is limited to MANUAL
+tasks that are still running. Resetting a slice of a terminal task would need its task reset too, and terminal task states stay absorbing for
+the TID (R-G1); such a rerun must create a **new** task.
 
 ### 7.5 Task-level terminal calls: `task_set_bad_request` (400) and `task_kill` (550)
 Both are SGA API methods taking a `TaskHandle` (`g_task`); neither is ever issued by the TID.
@@ -375,28 +432,55 @@ Both are SGA API methods taking a `TaskHandle` (`g_task`); neither is ever issue
 - Slices are **not** touched (§7.2): unstarted slices remain `0`; in-flight slices finish and write their own rows, which no longer affect the task.
 - Typical callers: a worker that finds that slice args / `app` / `cmp` can never work calls `task_set_bad_request` (400); an admin or system calls `task_kill` (550).
 
+### 7.6 Admin slice rerun: `task_slice_reset` (500 → 120, MANUAL tasks only)
+SGA API method taking a `TaskSliceHandle`; never issued by the TID. Lets an admin rerun a permanently failed slice of a stuck MANUAL task (§4.2).
+
+- One `UPDATE tbl_taskslice SET status = 120, status_utc = now, status_host, status_msg ... WHERE gdid = :g_slice AND g_task = :g_task AND status = 500`
+  joined to its task `AND mode = 100 AND status IN (100,120)`. 0 rows ⇒ returns `False`, nothing changes (unknown slice, not `500`, AUTOFAIL or terminal task).
+- `run_count` is **kept**: it is the release guard of an attempt (§7.3); lowering it would let a reaped-but-alive worker release a newer attempt with the
+  same `run_count`. As `run_count > retry_limit` already, the reset grants **exactly one** more execution: its failure is `500` at once (§5.1).
+  The admin may reset again, or kill the task (`task_kill`).
+- The slice is picked up after the normal retry back-off (§5.2, ≤ `slice_backoff_cap_sec`). `result` (the previous error) is kept until the next release.
+- **AUTOFAIL is refused**: its first `500` slice fails the task (R-RUN-3), even if the TID has not stamped it yet.
+- **Not refused past `ed_utc`**, but then too late: acquire hands out no new work (§7.1), so with `F = 0` and nothing in flight the TID stamps `600` (R-RUN-4).
+- **TID safety**: in MANUAL mode `F > 0` only blocks R-RUN-4; a sweep that read the slice before the reset just skips that stamp. No stamp can be
+  invalidated, because AUTOFAIL (where `F > 0` stamps `500`) is refused.
+
 ---
 
 ## 8. Configuration
 
 | Key | Default | Meaning |
 |---|---|---|
-| `tid.period_sec` | 15 | cycle period (±20 % jitter) |
-| `tid.batch_size` | 200 | tasks per transaction |
-| `tid.expiry_grace_sec` | 60 | `grace` of R-RUN-4 |
-| `slice.backoff_base_sec` / `slice.backoff_cap_sec` | 5 / 300 | back-off (§5.2) |
-| `tid.statement_timeout_ms` | 10000 | session timeouts |
+| `tid_lease_sec` | 60 | timeout of the TID sweep mutex `[sga, tid]` (§6.3), `60..3600`; only matters when the holder crashes |
+| `tid_batch_size` | 200 | tasks / reaped slices per transaction (`1..1000`) |
+| `tid_expiry_grace_sec` | 60 | `grace` of R-RUN-4 |
+| `slice_backoff_base_sec` / `slice_backoff_cap_sec` | 5 / 300 | back-off (§5.2); the cap is never below the base |
+| `tid_statement_timeout_ms` | 10000 | `statement_timeout` of TID transactions, min `100` |
 | `task_acquire_spread` | 4 | acquire spread window over best-priority tasks (§7.1), `1..16`, `1` = off |
+| `acquired_task_release_budget` | 100 | seconds a slice release retries transient DB errors (additive back-off 2, 4, 7, 7… s + jitter), `0` = no retries |
+
+| `ensure_task_invariants` | true | run the TID step in this process |
+| `drop_expired_mutexes` / `drop_expired_slots` | true | run the expired mutex / slot cleanup steps in this process |
+| `jitter_s` | 30 | the pause between daemon cycles is random in `5 .. 5 + jitter_s` seconds, `5..600` |
+| `max_step_failures` | 5 | consecutive temporary failures of a daemon step before its error is escalated, `1..100` |
+
+Out-of-range values are clamped. For numeric keys `0` means "not set" and yields the default, except `acquired_task_release_budget`
+where `0` is a valid value: e.g. to effectively turn the grace or the back-off off use a small value such as `0.001`.
+
+The cycle period is the SGA daemon cycle (`jitter_s`), shared by all daemon steps.
 
 ---
 
 ## 9. Observability
 
 - `status_msg` catalog (≤ 64 chars, `TASK_STATUS_MSG_MAX_LEN`): `started`, `retries/failures`, `all slices ok`, `slice failed`,
-  `expired before start`, `expired while running`, `antecedent missing`, `antecedent outcome`, `no slices`, `abandoned` (slice). `400`/`550` messages are supplied by the caller of `task_set_bad_request` / `task_kill`.
+  `expired before start`, `expired while running`, `antecedent missing`, `antecedent outcome`, `no slices`, `abandoned` (slice), `result too large` (slice), `invalid result` (slice). `400`/`550` messages are supplied by the caller of `task_set_bad_request` / `task_kill`.
 - Log every stamp (structured, see APM logging) at INFO with `ctag` as correlation, old→new status, rule id (`R-RUN-3`…), `N/S/F/R/X/C`.
-- Counters per cycle: tasks examined / stamped per target status / skipped-locked / cycle duration / slices reaped.
-- WARN if `skipped-locked` ratio is persistently high.
+- One INFO line per TID sweep: tasks examined / stamped per target status / slices reaped / sweep duration. (No skipped-locked
+  counter: the sweep takes no task row locks, §6.)
+- Acquire and a normal release are NOT logged by SGA memory: the slice executor (task execution daemon) logs slice outcomes
+  with `ctag` as rel. SGA memory logs only what the caller can not see: release retries (WARN) and a dropped stale release (WARN).
 
 ---
 
@@ -405,9 +489,7 @@ Both are SGA API methods taking a `TaskHandle` (`g_task`); neither is ever issue
 1. ✅ (done in API) Releases take the `TaskAcquiredSlice` returned by acquire ([sgamemory.py](./sgamemory.py)); the release guard (§7.3) uses its `slice.run_count`, so `TaskSliceHandle` needs no `run_count`. The slice timeout is the task's `slice_timeout_sec` (`acquired.task.slice_timeout_sec`).
 2. ✅ (done in API stubs) New `TaskHandle`, `task_set_bad_request`, `task_kill` (§7.5); acquire/release docstrings updated to the contracts of §5.1, §7.1, §7.3.
 3. ✅ (done in DDL) `tbl_task.slice_timeout_sec` with check constraint; antecedent comment contradiction fixed; slice `120`/`500`/`run_count` semantics documented.
-4. ⏳ Implementation in [pgsgamemory.py](./pgsgamemory.py): acquire gating (§7.1), atomic release classification (§5.1), reaper (§5.3), task batch (§6), the two terminal calls (§7.5).
-5. ⏳ DBs created from the previous script version need: `ALTER TABLE tbl_task ADD COLUMN slice_timeout_sec int NOT NULL DEFAULT 900; ALTER TABLE tbl_task ADD CONSTRAINT chk_task_slice_timeout CHECK (slice_timeout_sec BETWEEN 1 AND 86400);`
-   (drop the `DEFAULT` afterwards if creators must always supply it).
+4. ✅ (done) Implementation in [pgsgamemory.py](./pgsgamemory.py): acquire gating (§7.1), atomic release classification (§5.1), reaper (§5.3), task batch (§6), the two terminal calls (§7.5).
 
 ---
 
@@ -417,14 +499,22 @@ Both are SGA API methods taking a `TaskHandle` (`g_task`); neither is ever issue
 2. **Property tests**: (a) idempotence — applying evaluator twice yields no second change; (b) transitions only from the §3 allowed table;
    (c) terminal states never change; (d) status 120 never returns to 100.
 3. **PG integration** (real Postgres, see [memory.pg.sql](./memory.pg.sql)): scenarios with slices driven by simulated workers.
-4. **Concurrency**: 2–4 TID instances + N workers on the same data set; assert (a) no task stamped twice per change, (b) no waits on locks
-   (`lock_timeout` tiny), (c) final statuses equal the single-TID result, (d) concurrent admin KILL never overwritten.
-5. **Starvation**: > `batch_size` permanently-waiting tasks do not prevent processing of later tasks (§6.2).
+4. **Concurrency**: 2–4 overlapping sweeps (mutex bypassed) + N workers on the same data set; assert (a) no task stamped twice per change,
+   (b) final statuses equal the single-TID result, (c) concurrent admin KILL never overwritten. Sweep mutex: held during the sweep, released
+   after (also on error), a live foreign mutex skips the run, a crashed holder's mutex expires after `tid_lease_sec`.
+5. **Full sweep / starvation**: > `batch_size` permanently-waiting tasks do not delay later tasks: one run sweeps all pages (§6.1, §6.2).
 6. **Reaper**: killed worker ⇒ slice reaped → retried → task reaches expected terminal status; stale release rejected (§7.3).
-7. **Antecedent**: matrix of §4.3 incl. deleted antecedent, cycle, self-reference.
+7. **Antecedent**: matrix of §4.3 incl. deleted antecedent, cycle, self-reference; terminal antecedent with slices in flight (autofail, kill): waits, then starts,
+   also when the last in-flight slice ends in `120` or is reaped.
 8. **Task-level calls** (§7.5): `task_set_bad_request` / `task_kill` on each non-terminal status → 400/550; on terminal or unknown task → `False`, no change;
    race with the TID stamp (exactly one wins); `status_msg` truncation to 64 chars; error details land in `status_data` (and are subject to the 256 KB check); slices untouched.
 9. **Slice timeout** (§5.3): per-task `slice_timeout_sec` honored by the reaper (two tasks with different values); check constraint rejects `0` and `86400+1`.
+10. **Slice reset** (§7.6): 500 → 120 keeps `run_count`/`result`; the rerun succeeds the task, or fails to `500` at once; repeatable; past `ed_utc` ⇒ `600`;
+    refused (False, no change) for AUTOFAIL, terminal task, slice not `500`, unknown/mismatched handle.
+11. **Generic plans** (§7.1): the hot SQL `PREPARE`d with `plan_cache_mode = force_generic_plan` and `enable_seqscan = off` uses its
+    partial index (acquire: `idx_task_runq` + `idx_taskslice_pending`, reaper: `idx_taskslice_inflight`, TID page: `idx_task_active`);
+    acquire never sorts the task backlog; a status bound as a parameter loses the partial index (self check).
+12. **Idempotent create** (§5.4): same `ctag` ⇒ `409` and nothing inserted, also when racing or when the task is already terminal; `ctag` validation.
 
 ---
 
@@ -437,7 +527,7 @@ Both are SGA API methods taking a `TaskHandle` (`g_task`); neither is ever issue
 | D3 | TID gates `0 → 100`; acquire requires task `100/120`. | Gives `sd_utc`/antecedent/stale logic one owner. Cost: start latency ≤ one cycle. |
 | D4 | Unusable antecedent ⇒ **600 STALE** (not 500). | The task itself never ran; matches "deleted antecedent ⇒ stale". |
 | D5 | Running task past `ed_utc` ⇒ 600 only if nothing in flight and no permanent failures; else wait / manual. | Keeps manual-mode contract; avoids killing live work. |
-| D6 | Keyset paging by `gdid` over partial index `idx_task_active`; acquire via partial `idx_task_runq` + `idx_taskslice_pending (g_task, seq)` (single statement: top task with eligible work, then its lowest-seq slice, no backlog sort); reaper via partial `idx_taskslice_inflight (start_utc)`. | Avoids starvation and full scans of terminal history. |
+| D6 | Keyset paging by `gdid` over partial index `idx_task_active`, full sweep per run; acquire via partial `idx_task_runq` + `idx_taskslice_pending (g_task, seq)` (single statement: top task with eligible work, then its lowest-seq slice, no backlog sort); reaper via partial `idx_taskslice_inflight (start_utc)`. | Avoids starvation and full scans of terminal history. |
 | D7 | Zero slices ⇒ **400** by TID. | An empty task would otherwise vacuously "succeed". |
 | D8 | `ed_utc` = "do not start after"; never a deadline for in-flight work (was Q1). | Task not started by `ed_utc` becomes `600`. |
 | D9 | No cascade of task terminal status to slices; unstarted slices stay `0` (was Q3). | They never ran; the history stays truthful. |
@@ -448,5 +538,9 @@ Both are SGA API methods taking a `TaskHandle` (`g_task`); neither is ever issue
 | D14 | Terminal exception details of a task (`task_set_bad_request`/`task_kill`) are stored in `tbl_task.status_data` (`jsonb`); `status_msg` is only a short summary (≤ 64 chars). | Error details do not fit 64 chars; `status_data` exists in the DDL for exactly this. |
 | D15 | Authorization of `task_kill` / `task_set_bad_request` callers (not modelled in the memory layer) will be protected by Azos permissions when we add them |
 | D16 | `Ambient.utc_now()` is the sole clock; the DB server clock is never used. No skew tolerance on the reaper. | `sd_utc`/`ed_utc` come from the creating host anyway; `Ambient` is controllable (own NTP) and mockable in tests; NTP skew (≤ 0.5 s) is negligible against `slice_timeout_sec` (120+ min expected) and `grace`. |
+| D17 | TID sweeps run under the advisory SGA mutex `[sga, tid]` (set → sweep → release in `finally`); task rows are read without locks. | Cuts cluster load to one sweeping process at a time and removes WAL for unchanged tasks; correctness rests on the observed-status guard, so a lost mutex (UNLOGGED table, failover) only costs a duplicate sweep. Alt: row locks with `SKIP LOCKED` in every process (old design) - N× reads and lock WAL on every live task each cycle. |
+| D18 | MANUAL tasks with a failed slice stay stuck (no auto-expiry); the admin reruns a slice via `task_slice_reset` (500 → 120, `run_count` kept = one more try, allowed past `ed_utc`) or kills the task. | User decision: stuck manual tasks are surfaced on the admin UI. Keeping `run_count` preserves the release guard (§7.3); a fresh retry budget would need DDL. |
+| D19 | A dependent task also waits for slices in flight (`100`, not `120`) of its terminal antecedent (R-NEW-5). | "Completed" must mean that no antecedent work is running, else e.g. a cleanup task would run alongside it. |
+| D20 | `ctag` is supplied by the task creator and unique: the idempotency key of `task_create`; a duplicate fails with `409`, the existing task is not returned (§5.4). | A lost commit response made a retried create produce a duplicate task. Returning the existing task could hide a `ctag` reused for different work. |
 
 

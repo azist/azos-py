@@ -12,7 +12,6 @@ from itertools import count
 from random import uniform
 from time import monotonic, perf_counter
 from typing import override
-from uuid import uuid4
 
 import asyncpg
 
@@ -20,10 +19,11 @@ from azos.ambient import Ambient
 from azos.chassis import AppChassis, AppComponent
 from azos.daemons import IAsyncDaemonControl
 from azos.db.filters import Filter
-from azos.db.pgconnector import PgConnector, PgASTXlat, bind
+from azos.db.pgconnector import PgConnector, PgASTXlat, bind, json_encode
 from azos.descriptor import Descriptor
-from azos.exceptions import AzosError
+from azos.exceptions import AzosError, dump_error_into_dict
 from azos.gdid8 import GDIDGenerator
+from azos.utils import sanitize_storable_text
 import azos.sky.constraints as sz
 from azos.sky.sgamemory import (
     MutexHandle, MutexInfo, MutexSetArgs, RamSlotData, RamSlotGetArgs, RamSlotInfo, RamSlotSetArgs, SGAMemory,
@@ -35,11 +35,25 @@ from azos.sky.sgamemory import (
 # Name of the PgConnector pool used for SGA memory operations
 SGA_MEMORY_POOL_NAME = "sga-memory"
 
-# Inserts a new mutex record. Fails with a unique violation if [ns, key] already exists.
-SQL_MUTEX_SET = '''INSERT INTO tbl_mutex
-("gdid", "owner_app", "owner_cmp", "set_host", "set_utc", "set_actor","set_origin", "end_utc", "description", "ns", "key", "value")
-VALUES
-($gdid, $owner_app, $owner_cmp, $set_host, $set_utc, $set_actor, $set_origin, $end_utc, $description, $ns, $key, $value)'''
+# Sets a mutex in ONE statement: drops an EXPIRED holder of the same [ns, key] (if any), then inserts the new mutex
+# with a new gdid. A mutex is only ever inserted or deleted, never updated. Fails with a unique violation if a live
+# (not expired) mutex holds [ns, key]. `$set_utc` (= now) is the expiry cut-off.
+# The WHERE on `dropped` makes the INSERT read the DELETE CTE, which forces the DELETE to finish first (an
+# unreferenced data-modifying CTE runs AFTER the main query); the unique check ignores the row deleted by this
+# same transaction. Racing setters of one expired key: the DELETE row lock serializes them, exactly one INSERT wins.
+# A late `mutex_release` of the expired holder deletes by its old gdid and can not remove the new mutex.
+# INSERT ... SELECT (not VALUES, which can not have WHERE) with explicit casts, so parameter types do not depend on inference
+SQL_MUTEX_SET = '''WITH dropped AS (
+  DELETE FROM tbl_mutex
+  WHERE ("ns" = $ns) AND ("key" = $key) AND ("end_utc" < $set_utc)
+  RETURNING 1
+)
+INSERT INTO tbl_mutex
+("gdid", "owner_app", "owner_cmp", "set_host", "set_utc", "set_actor", "set_origin", "end_utc", "description", "ns", "key", "value")
+SELECT
+  $gdid::bigint, $owner_app::varchar, $owner_cmp::varchar, $set_host::varchar, $set_utc::timestamp, $set_actor::varchar,
+  $set_origin::bigint, $end_utc::timestamp, $description::varchar, $ns::varchar, $key::varchar, $value::varchar
+WHERE (SELECT count(*) FROM dropped) >= 0'''
 
 # Selects mutex records as `MutexInfo` fields; the caller appends WHERE/ORDER/LIMIT clauses.
 SQL_MUTEX_LIST = '''SELECT "gdid", "owner_app", "owner_cmp", "set_host", "set_utc", "set_actor", "set_origin",
@@ -77,9 +91,11 @@ ON CONFLICT ("ns", "key") DO UPDATE SET
   "value"       = EXCLUDED."value"'''
 
 # Fetches a slot by [ns, key] returning the full record. Expired slots are treated as absent.
-SQL_SLOT_GET = '''SELECT "ns", "key", "value", "set_cmp", "description", "end_utc"
+# `$gdid` = 0 matches any version, otherwise only the slot with that exact gdid (version check)
+SQL_SLOT_GET = '''SELECT "gdid", "ns", "key", "value", "set_cmp", "description", "end_utc"
 FROM tbl_slot
-WHERE "ns" = $ns AND "key" = $key AND ("end_utc" IS NULL OR "end_utc" >= $now)'''
+WHERE "ns" = $ns AND "key" = $key AND ($gdid::bigint = 0 OR "gdid" = $gdid::bigint)
+  AND ("end_utc" IS NULL OR "end_utc" >= $now)'''
 
 # Selects slot records as `RamSlotInfo` fields; the caller appends WHERE/ORDER/LIMIT clauses.
 # The value itself is not returned, only its serialized size in bytes (`value_size`).
@@ -92,8 +108,11 @@ SLOT_LIST_ALLOWED_FIELDS = ["gdid", "set_app", "set_cmp", "ns", "key"]
 # Default `ORDER BY` clause of slot list used when `Filter.order` is absent
 SLOT_LIST_DEFAULT_ORDER = '"gdid"'
 
-# Deletes a slot by [ns, key]. Returns the deleted GDID or nothing if not found.
-SQL_SLOT_DELETE = 'DELETE FROM tbl_slot WHERE "ns" = $ns AND "key" = $key RETURNING "gdid"'
+# Deletes a slot by [ns, key] regardless of expiry. Returns the deleted GDID or nothing if not found.
+# `$gdid` = 0 matches any version, otherwise only the slot with that exact gdid (version check)
+SQL_SLOT_DELETE = '''DELETE FROM tbl_slot
+WHERE "ns" = $ns AND "key" = $key AND ($gdid::bigint = 0 OR "gdid" = $gdid::bigint)
+RETURNING "gdid"'''
 
 # Deletes all slots that reached past their EOL and returns the count of dropped rows.
 SQL_SLOT_DROP_EXPIRED = '''WITH deleted AS (DELETE FROM tbl_slot WHERE "end_utc" IS NOT NULL AND "end_utc" < $now RETURNING "gdid")
@@ -111,6 +130,14 @@ TASK_ACQUIRE_SPREAD_MAX = 16
 # additive back-off: delays of the first attempts, then the last one repeats, each plus a random jitter of 0..JITTER
 RELEASE_BUDGET_DFLT_SEC = 100.0
 RELEASE_BUDGET_MAX_SEC = 600.0
+
+# TID sweep mutex: only the process holding [TID_MUTEX_NS, TID_MUTEX_KEY] runs a sweep; the mutex is released right after
+# the sweep, its timeout `tid_lease_sec` (config) only frees it when the holder crashes mid-sweep
+TID_MUTEX_NS = "sga"
+TID_MUTEX_KEY = "tid"
+TID_MUTEX_OWNER_CMP = "sgamemory.tid"
+TID_LEASE_MIN_SEC = 60.0
+TID_LEASE_MAX_SEC = 3600.0
 RELEASE_RETRY_DELAYS_SEC = (2.0, 4.0, 7.0)
 RELEASE_RETRY_JITTER_SEC = 0.3
 
@@ -160,6 +187,9 @@ _SQL_TASK_SLICE_INFO_WHERE = '''FROM tbl_taskslice s JOIN tbl_task t ON t."gdid"
 WHERE s."gdid" = $g_slice AND s."g_task" = $g_task'''
 SQL_TASK_SLICE_INFO = f'SELECT {_SQL_SLICE_COLS} {_SQL_TASK_SLICE_INFO_WHERE}'
 SQL_TASK_SLICE_INFO_DETAILED = f'SELECT {_SQL_SLICE_COLS}, {_SQL_SLICE_DETAIL_COLS} {_SQL_TASK_SLICE_INFO_WHERE}'
+
+# Name of the DB unique constraint on the task `ctag`: the idempotency key of task creation (memory.pg.sql)
+TASK_CTAG_CONSTRAINT = "uk_task_ctag"
 
 # Inserts a new task in CREATED status (memory.tasks.prd.md §5.4)
 SQL_TASK_INSERT = f'''INSERT INTO tbl_task
@@ -297,6 +327,26 @@ WHERE
 RETURNING s."status"
 '''
 
+# Releases the slice as FAILED (500) permanently, regardless of retries left: used when retrying can not help,
+# e.g. a success release whose result is over the size limit or can not be stored (an implementation bug of the slice code)
+SQL_TASK_SLICE_RELEASE_FAILED_PERMANENTLY = f'''
+UPDATE tbl_taskslice s SET
+  "status"      = {sz.SLICE_STATUS_FAILED},
+  "status_utc"  = $now,
+  "status_host" = $host,
+  "status_msg"  = $msg,
+  "result"      = $result
+WHERE
+  {_SQL_SLICE_RELEASE_GUARD}
+RETURNING s."status"
+'''
+
+# Name of the DB check constraint limiting the slice result size (memory.pg.sql)
+SLICE_RESULT_MAXSIZE_CONSTRAINT = "chk_taskslice_result_maxsize"
+
+# Chars of the head and of the tail of a rejected slice result kept as a debugging snippet
+SLICE_RESULT_SNIPPET_CHARS = 1024
+
 # Releases the slice as succeeded (final)
 SQL_TASK_SLICE_RELEASE_SUCCESS = f'''
 UPDATE tbl_taskslice s SET
@@ -308,6 +358,15 @@ UPDATE tbl_taskslice s SET
 WHERE
   {_SQL_SLICE_RELEASE_GUARD}
 RETURNING s."status"
+'''
+
+# Tells whether an earlier try of the same release did commit although its response was lost: the slice is still at this
+# attempt (`run_count`), is not in flight, and carries this very release stamp (`status_utc` = $now, `status_host`)
+SQL_TASK_SLICE_RELEASE_CONFIRM = f'''
+SELECT s."status" FROM tbl_taskslice s
+WHERE
+  (s."gdid" = $g_slice) AND (s."g_task" = $g_task) AND (s."run_count" = $run_count) AND
+  (s."status" <> {sz.SLICE_STATUS_RUNNING}) AND (s."status_utc" = $now) AND (s."status_host" = $host)
 '''
 
 # Task-level terminal call (memory.tasks.prd.md §7.5): changes only a non-terminal task, never overwrites a terminal one
@@ -327,6 +386,44 @@ RETURNING "gdid"
 
 SQL_TASK_SET_BAD_REQUEST = _sql_task_terminate(sz.TASK_STATUS_BAD_REQUEST)
 SQL_TASK_KILL = _sql_task_terminate(sz.TASK_STATUS_KILLED)
+
+# Admin rerun of a FAILED slice (memory.tasks.prd.md §7.6): 500 -> 120 only for a running (100/120) MANUAL task.
+# `run_count` is kept (release guard of §7.3), so the slice gets one more execution after the normal back-off
+SQL_TASK_SLICE_RESET = f'''
+UPDATE tbl_taskslice s SET
+  "status"      = {sz.SLICE_STATUS_RETRYING},
+  "status_utc"  = $now,
+  "status_host" = $host,
+  "status_msg"  = $msg
+FROM
+  tbl_task t
+WHERE
+  (s."gdid" = $g_slice) AND (s."g_task" = $g_task) AND (s."status" = {sz.SLICE_STATUS_FAILED}) AND
+  (t."gdid" = s."g_task") AND (t."mode" = {sz.TASK_MODE_MANUAL}) AND
+  (t."status" IN ({sz.TASK_STATUS_RUNNING}, {sz.TASK_STATUS_RETRYING}))
+RETURNING s."gdid"
+'''
+
+
+def _status_msg(message: str | None) -> str | None:
+    """
+    Caller-supplied status message as stored in `status_msg`: characters PG can not store are escaped (they must never fail
+    a release), then truncated to the column size (in this order, as escapes make the text longer)
+    """
+    return sanitize_storable_text(str(message))[:sz.TASK_STATUS_MSG_MAX_LEN] if message else None
+
+
+def _result_snippet(result: dict) -> str:
+    """Storable `<head> ... <tail>` debugging snippet of a rejected slice result; `repr` when it is not JSON serializable"""
+    try:
+        text = json_encode(result)
+    except Exception:
+        try:
+            text = repr(result)
+        except Exception:  # a broken __repr__ must not break the release
+            text = "<unprintable>"
+    n = SLICE_RESULT_SNIPPET_CHARS
+    return sanitize_storable_text(text if len(text) <= 2 * n + 5 else f"{text[:n]} ... {text[-n:]}")
 
 
 def _row_to(cls, row):
@@ -350,7 +447,8 @@ def _split_acquired(row) -> TaskAcquiredSlice:
 def _is_transient_db_error(err: Exception) -> bool:
     """
     True for DB errors which may heal by retrying the same statement: connection loss/failure (08xxx), server
-    shutdown/switchover (57P01 admin, 57P02 crash, 57P03 cannot connect now), too many connections (53300) and
+    shutdown/switchover (57P01 admin, 57P02 crash, 57P03 cannot connect now), a node which is read-only after a failover
+    (25006), a query canceled by timeout or admin (57014), too many connections (53300) and
     network/connect timeouts (OSError incl. TimeoutError). Bad data, constraint violations, closed pool etc. are not transient
     """
     return isinstance(err, (
@@ -358,26 +456,30 @@ def _is_transient_db_error(err: Exception) -> bool:
         asyncpg.exceptions.AdminShutdownError,
         asyncpg.exceptions.CrashShutdownError,
         asyncpg.exceptions.CannotConnectNowError,
+        asyncpg.exceptions.ReadOnlySQLTransactionError,
+        asyncpg.exceptions.QueryCanceledError,
         asyncpg.exceptions.TooManyConnectionsError,
         OSError,
     ))
 
 
 @contextmanager
-def _db_guard(frm: str):
+def _db_guard(frm: str, entity: str = "task"):
     """
-    Wraps raw asyncpg errors of task calls into `AzosError`: bad data -> 400, e.g. constraint/check violations such as
-    args over 256 KB (23xxx), data exceptions (22xxx), client-side argument encoding errors (e.g. int out of smallint range);
-    any other DB error -> 500. Not used by the TID which classifies raw errors via `_is_permanent_error`
+    Wraps raw asyncpg and network errors of mutex/slot/task calls into `AzosError`: bad data -> 400, e.g. constraint/check
+    violations such as task args over 256 KB or slot value over 1 MB (23xxx), data exceptions (22xxx), client-side argument
+    encoding errors (e.g. int out of smallint range); any other DB error and network errors (`OSError` incl. connect
+    timeouts, e.g. leaked after release retries are exhausted) -> 500. `AzosError` raised inside passes through as-is.
+    `entity` names the object in the error message. Not used by the TID sweep internals which leak raw errors to `_run_step`
     """
     try:
         yield
-    except (asyncpg.exceptions.PostgresError, asyncpg.exceptions.InterfaceError) as cause:
+    except (asyncpg.exceptions.PostgresError, asyncpg.exceptions.InterfaceError, OSError) as cause:
         bad = isinstance(cause, (asyncpg.exceptions.DataError,
                                  asyncpg.exceptions.IntegrityConstraintViolationError,
                                  ValueError))  # client-side argument encoding error is an InterfaceError + ValueError
         raise AzosError(
-            message=f"{'Bad task data' if bad else 'Task DB error'}: {cause.__class__.__name__}: {cause}",
+            message=f"{f'Bad {entity} data' if bad else f'{entity.capitalize()} DB error'}: {cause.__class__.__name__}: {cause}",
             topic="sgamemory",
             frm=frm,
             src=400 if bad else 500,
@@ -398,7 +500,7 @@ WITH cand AS (
   FROM
     tbl_taskslice s JOIN tbl_task t ON t."gdid" = s."g_task"
   WHERE
-    s."status" = {sz.SLICE_STATUS_RUNNING} AND s."start_utc" < $now - t."slice_timeout_sec" * interval '1 second'
+    s."status" = {sz.SLICE_STATUS_RUNNING} AND s."start_utc" < $now::timestamp - t."slice_timeout_sec" * interval '1 second'
   ORDER BY
     s."gdid"
   LIMIT $batch
@@ -409,7 +511,7 @@ UPDATE tbl_taskslice s SET
   "status_utc"  = $now,
   "status_host" = $host,
   "status_msg"  = 'abandoned',
-  "result"      = '{{"error": "abandoned: slice timeout"}}'::jsonb
+  "result"      = '{{"error": {{"type": "SliceTimeout", "msg": "abandoned: slice timeout"}}}}'::jsonb
 FROM
   cand c, tbl_task t
 WHERE
@@ -418,15 +520,20 @@ WHERE
   (s."status" = {sz.SLICE_STATUS_RUNNING})
 '''
 
-# Phase 2: a page of non-terminal tasks (keyset by gdid - no starvation) with slice aggregates (lock-free read of slices)
+# Phase 2: a page of non-terminal tasks (keyset by gdid, served by `idx_task_active`) with slice aggregates
 # and antecedent status (NULL when there is no antecedent or it does not exist - told apart by g_antecedent).
-# Row-locks ONLY task rows with SKIP LOCKED. No DB clock: `now` is evaluated in Python from `Ambient.utc_now()`.
-# NO KEY UPDATE (not UPDATE): the stamp changes no key, and it does not conflict with FK `KEY SHARE` locks
-# taken on the task row by slice inserts/deletes (memory.tasks.prd.md §6.3 deadlock-freedom argument).
-SQL_TID_TASK_PAGE = '''
+# `ant_inflight` = the antecedent still has slices held by workers (100), which may be so even when it is already terminal
+# (autofail/kill/bad request do not stop them). Only 100 counts: 0/120 slices of a terminal task are never acquired again.
+# Lock-free read (no FOR UPDATE): tasks that do not change write nothing (no WAL); concurrent stamps are made safe
+# by the `status = $observed` guard of `SQL_TID_STAMP_TASK` (memory.tasks.prd.md §6.3).
+# No DB clock: `now` is evaluated in Python from `Ambient.utc_now()`.
+SQL_TID_TASK_PAGE = f'''
 SELECT
   t."gdid", t."ctag", t."status", t."mode", t."sd_utc", t."ed_utc",
   t."g_antecedent", t."antecedent_success", an."status" AS "ant_status",
+  EXISTS (
+    SELECT 1 FROM tbl_taskslice ans WHERE (ans."g_task" = t."g_antecedent") AND (ans."status" = {sz.SLICE_STATUS_RUNNING})
+  ) AS "ant_inflight",
   ag."n", ag."s", ag."f", ag."r", ag."x", ag."c", ag."rc"
 FROM
   tbl_task t
@@ -434,23 +541,23 @@ FROM
       tbl_task an ON an."gdid" = t."g_antecedent"
 CROSS JOIN LATERAL (
   SELECT count(*) AS "n",
-         count(*) FILTER (WHERE "status" = 200) AS "s",
-         count(*) FILTER (WHERE "status" = 500) AS "f",
-         count(*) FILTER (WHERE "status" = 120) AS "r",
-         count(*) FILTER (WHERE "status" = 100) AS "x",
-         count(*) FILTER (WHERE "status" = 0)   AS "c",
-         coalesce(max("run_count"), 0)          AS "rc"
+         count(*) FILTER (WHERE "status" = {sz.SLICE_STATUS_SUCCEEDED}) AS "s",
+         count(*) FILTER (WHERE "status" = {sz.SLICE_STATUS_FAILED}) AS "f",
+         count(*) FILTER (WHERE "status" = {sz.SLICE_STATUS_RETRYING}) AS "r",
+         count(*) FILTER (WHERE "status" = {sz.SLICE_STATUS_RUNNING}) AS "x",
+         count(*) FILTER (WHERE "status" = {sz.SLICE_STATUS_CREATED}) AS "c",
+         coalesce(max("run_count"), 0) AS "rc"
   FROM tbl_taskslice WHERE "g_task" = t."gdid"
 ) ag
 WHERE
-  (t."gdid" > $cursor) AND (t."status" IN (0, 100, 120))
+  (t."gdid" > $cursor) AND (t."status" IN ({sz.TASK_STATUS_CREATED}, {sz.TASK_STATUS_RUNNING}, {sz.TASK_STATUS_RETRYING}))
 ORDER BY
   t."gdid"
 LIMIT $batch
-FOR NO KEY UPDATE OF t SKIP LOCKED
 '''
 
-# Stamps the task status. The `status = $observed` guard never overwrites concurrent kill/bad-request/other writers.
+# Stamps the task status. The `status = $observed` guard never overwrites concurrent kill/bad-request/other writers,
+# and of two sweeps stamping the same task only the first wins (task statuses only move forward, so no ABA).
 SQL_TID_STAMP_TASK = '''
 UPDATE tbl_task
 SET
@@ -469,7 +576,7 @@ class TaskStamp:
 
 
 def evaluate_task(*, status: int, mode: int, now: datetime, sd_utc: datetime, ed_utc: datetime,
-                  has_antecedent: bool, ant_status: int | None, antecedent_success: bool,
+                  has_antecedent: bool, ant_status: int | None, ant_inflight: bool, antecedent_success: bool,
                   n: int, s: int, f: int, r: int, x: int, rc: int, grace: timedelta) -> TaskStamp | None:
     """
     Pure, total function of (task, slice aggregates, antecedent, now) -> new task status or None for "no change".
@@ -484,6 +591,7 @@ def evaluate_task(*, status: int, mode: int, now: datetime, sd_utc: datetime, ed
             if ant_status in (sz.TASK_STATUS_CREATED, sz.TASK_STATUS_RUNNING, sz.TASK_STATUS_RETRYING): return None  # R-NEW-5 wait
             if antecedent_success and ant_status != sz.TASK_STATUS_SUCCEEDED:
                 return TaskStamp(sz.TASK_STATUS_STALE, "antecedent outcome", "R-NEW-4")
+            if ant_inflight: return None  # R-NEW-5 wait: antecedent is terminal but workers still execute its slices
         if now < sd_utc: return None  # R-NEW-6
         return TaskStamp(sz.TASK_STATUS_RUNNING, "started", "R-NEW-7")
 
@@ -520,7 +628,7 @@ class PgSGAMemory(SGAMemory):
         self._tid_batch_size       = min(1000, max(1, config.as_int('tid_batch_size') or 200))
         self._tid_grace            = timedelta(seconds=max(0.0, config.as_float('tid_expiry_grace_sec') or 60.0))
         self._tid_statement_ms     = max(100, config.as_int('tid_statement_timeout_ms') or 10000)
-        self._tid_cursor           = 0  # keyset cursor, instance-local state only
+        self._tid_lease_sec        = min(TID_LEASE_MAX_SEC, max(TID_LEASE_MIN_SEC, config.as_float('tid_lease_sec') or TID_LEASE_MIN_SEC))
         # Acquire spread (see SQL_TASK_SLICE_ACQUIRE): window of best-priority tasks workers rotate over, 1 = off.
         # The rotation counter is phase-shifted by the process instance id so that processes do not move in lockstep
         self._task_acquire_spread  = min(TASK_ACQUIRE_SPREAD_MAX, max(1, config.as_int('task_acquire_spread') or TASK_ACQUIRE_SPREAD_DFLT))
@@ -575,8 +683,9 @@ class PgSGAMemory(SGAMemory):
         sql = (f"{SQL_MUTEX_LIST}{where_sql} ORDER BY {order_sql}"
                f" LIMIT ${len(params) + 1} OFFSET ${len(params) + 2}")
 
-        async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
-            rows = await conn.fetch(sql, *params, filter.paging_limit, filter.paging_offset)
+        with _db_guard("mutex_list", "mutex"):
+            async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
+                rows = await conn.fetch(sql, *params, filter.paging_limit, filter.paging_offset)
 
         return [MutexInfo(**row) for row in rows]
 
@@ -597,46 +706,50 @@ class PgSGAMemory(SGAMemory):
 
         gdid = self._gdid.generate("sga::tbl_mutex")
 
-        try:
-            # pg connection stores prepared statements automatically
-            async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
-                await conn.execute(
-                    *bind(
-                        SQL_MUTEX_SET,
-                        gdid=gdid,
-                        owner_app=args.owner_app,
-                        owner_cmp=args.owner_cmp,
-                        set_host=self.chassis.host[:sz.ENTITY_ID_MAX_LEN],
-                        set_utc=set_utc,
-                        set_actor=Ambient.get_user().name[:sz.ENTITY_ID_MAX_LEN],
-                        set_origin=self.chassis.origin,
-                        end_utc=end_utc,
-                        description=args.description,
-                        ns=args.ns,
-                        key=args.key,
-                        value=args.value,
-                    ),
-                )
-        except asyncpg.exceptions.UniqueViolationError as cause:
-            raise AzosError(
-                message=f"Mutex violation: ns=`{args.ns}` key=`{args.key}`",
-                topic="sgamemory",
-                frm=f"mutex_set(ns=`{args.ns}`, key=`{args.key}`)",
-                src=429,
-            ) from cause
+        with _db_guard("mutex_set", "mutex"):
+            try:
+                # pg connection stores prepared statements automatically
+                async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
+                    await conn.execute(
+                        *bind(
+                            SQL_MUTEX_SET,
+                            gdid=gdid,
+                            owner_app=args.owner_app,
+                            owner_cmp=args.owner_cmp,
+                            set_host=self.chassis.host[:sz.HOST_MAX_LEN],
+                            set_utc=set_utc,
+                            set_actor=Ambient.get_user().name[:sz.ENTITY_ID_MAX_LEN],
+                            set_origin=self.chassis.origin,
+                            end_utc=end_utc,
+                            description=args.description,
+                            ns=args.ns,
+                            key=args.key,
+                            value=args.value,
+                        ),
+                    )
+            except asyncpg.exceptions.UniqueViolationError as cause:
+                raise AzosError(
+                    message=f"Mutex violation: ns=`{args.ns}` key=`{args.key}`",
+                    topic="sgamemory",
+                    frm=f"mutex_set(ns=`{args.ns}`, key=`{args.key}`)",
+                    src=429,
+                ) from cause
 
         return MutexHandle(g_mutex=gdid)
 
     @override
     async def mutex_release(self, handle: MutexHandle) -> bool | None:
         """
-        Releases the mutex. True if it was released, False if not found/already released.
+        Releases the mutex. True if it was released, False if not found/already released, None if the memory is closed.
+        Like slice release, this does not require an active daemon (only a live connector), so that mutexes held during
+        shutdown (e.g. by a TID sweep in progress) are given back at once instead of lingering until they expire
         """
-        if not self.is_daemon_active or self._pgc is None:
+        if self._pgc is None:
             return None
 
-        async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
-            was = await conn.fetchval(*bind(SQL_MUTEX_RELEASE, gdid=handle.g_mutex))
+        with _db_guard("mutex_release", "mutex"):
+            async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
+                was = await conn.fetchval(*bind(SQL_MUTEX_RELEASE, gdid=handle.g_mutex))
 
         return was is not None
 
@@ -683,8 +796,9 @@ class PgSGAMemory(SGAMemory):
         sql = (f"{SQL_SLOT_LIST}{where_sql} ORDER BY {order_sql}"
                f" LIMIT ${len(params) + 1} OFFSET ${len(params) + 2}")
 
-        async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
-            rows = await conn.fetch(sql, *params, filter.paging_limit, filter.paging_offset)
+        with _db_guard("ram_slot_list", "slot"):
+            async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
+                rows = await conn.fetch(sql, *params, filter.paging_limit, filter.paging_offset)
 
         return [RamSlotInfo(**row) for row in rows]
 
@@ -705,26 +819,29 @@ class PgSGAMemory(SGAMemory):
 
         gdid = self._gdid.generate("sga::tbl_slot")
 
-        async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
-            await conn.execute(
-                *bind(
-                    SQL_SLOT_SET,
-                    gdid=gdid,
-                    set_app=self.chassis.app[:sz.APP_NAME_MAX_LEN],
-                    set_cmp=args.component,
-                    set_host=self.chassis.host[:sz.ENTITY_ID_MAX_LEN],
-                    set_utc=set_utc,
-                    set_actor=Ambient.get_user().name[:sz.ENTITY_ID_MAX_LEN],
-                    set_origin=self.chassis.origin,
-                    end_utc=end_utc,
-                    description=args.description,
-                    ns=args.ns,
-                    key=args.key,
-                    value=args.value,
-                ),
-            )
+        # The value size is bounded by the DB check `chk_slot_value_max_1mb`; `_db_guard` maps its violation to 400
+        with _db_guard("ram_slot_set", "slot"):
+            async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
+                await conn.execute(
+                    *bind(
+                        SQL_SLOT_SET,
+                        gdid=gdid,
+                        set_app=self.chassis.app[:sz.APP_NAME_MAX_LEN],
+                        set_cmp=args.component,
+                        set_host=self.chassis.host[:sz.HOST_MAX_LEN],
+                        set_utc=set_utc,
+                        set_actor=Ambient.get_user().name[:sz.ENTITY_ID_MAX_LEN],
+                        set_origin=self.chassis.origin,
+                        end_utc=end_utc,
+                        description=args.description,
+                        ns=args.ns,
+                        key=args.key,
+                        value=args.value,
+                    ),
+                )
 
         return RamSlotData(
+            gdid=gdid,
             ns=args.ns,
             key=args.key,
             value=args.value,
@@ -737,14 +854,24 @@ class PgSGAMemory(SGAMemory):
     async def ram_slot_get(self, args: RamSlotGetArgs) -> RamSlotData | None:
         """
         Gets the RAM slot record by [ns, key]. Returns None if the slot does not exist
-        or has already expired.
+        or has already expired. When `args.gdid` is set (non-zero), also returns None if the slot
+        was replaced since (its current gdid differs).
+        Raises `AzosError(src=503)` when the memory is not active (not started or shutting down): whether the slot exists is
+        then unknown, and None would wrongly mean that it does not.
         """
         if not self.is_daemon_active or self._pgc is None:
-            return None
+            raise AzosError(
+                message="SGA memory is not active: can not read slots",
+                topic="sgamemory",
+                frm=f"ram_slot_get(ns=`{args.ns}`, key=`{args.key}`)",
+                src=503,
+                status_code=503,
+            )
 
         now = Ambient.utc_now()
-        async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
-            row = await conn.fetchrow(*bind(SQL_SLOT_GET, ns=args.ns, key=args.key, now=now))
+        with _db_guard("ram_slot_get", "slot"):
+            async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
+                row = await conn.fetchrow(*bind(SQL_SLOT_GET, ns=args.ns, key=args.key, gdid=args.gdid or 0, now=now))
 
         if row is None:
             return None
@@ -753,6 +880,7 @@ class PgSGAMemory(SGAMemory):
         timeout = (end_utc - now).total_seconds() if end_utc is not None else None
 
         return RamSlotData(
+            gdid=row["gdid"],
             ns=row["ns"],
             key=row["key"],
             value=row["value"],
@@ -764,13 +892,15 @@ class PgSGAMemory(SGAMemory):
     @override
     async def ram_slot_delete(self, args: RamSlotGetArgs) -> bool:
         """
-        Deletes the RAM slot record by [ns, key]. Returns True if deleted, False if not found.
+        Deletes the RAM slot record by [ns, key] regardless of expiry. Returns True if deleted, False if not found.
+        When `args.gdid` is set (non-zero), deletes only that exact version: a slot replaced since is kept (False).
         """
         if not self.is_daemon_active or self._pgc is None:
             return False
 
-        async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
-            was = await conn.fetchval(*bind(SQL_SLOT_DELETE, ns=args.ns, key=args.key))
+        with _db_guard("ram_slot_delete", "slot"):
+            async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
+                was = await conn.fetchval(*bind(SQL_SLOT_DELETE, ns=args.ns, key=args.key, gdid=args.gdid or 0))
 
         return was is not None
 
@@ -794,28 +924,63 @@ class PgSGAMemory(SGAMemory):
     @override
     async def ensure_task_invariants(self):
         """
-        TID: phase 1 reaps one batch of abandoned slices, phase 2 stamps one keyset page of task statuses from slice state.
-        Exactly one batch of each per call (no looping): the daemon loop is the loop and the keyset cursor carries over
-        between calls, so a full sweep takes ~ceil(live tasks / batch size) daemon cycles; latency is acceptable by design.
-        Uses only row locks with SKIP LOCKED (no mutexes) so any number of instances can run concurrently.
-        Errors leak to `_run_step`: an aborted cycle is safe as the TID keeps no state beyond the cursor and
-        every batch is its own transaction. See memory.tasks.prd.md §6.
+        TID: one full sweep (phase 1 reaps abandoned slices, phase 2 stamps task statuses from slice state) run by
+        at most one process at a time: the sweep runs under the SGA mutex [TID_MUTEX_NS, TID_MUTEX_KEY] which is released
+        right after. A process that finds the mutex taken (429) skips this cycle. The mutex timeout `tid_lease_sec` only
+        frees it when the holder crashes mid-sweep. Mutexes are advisory: should two sweeps ever overlap (e.g. a lost
+        mutex on failover) both stay correct as every stamp is guarded by the observed status. See memory.tasks.prd.md §6.
+        Errors leak to `_run_step`: an aborted sweep is safe as every batch is its own transaction.
         """
         if not self.is_daemon_active or self._pgc is None: return
 
+        try:
+            mutex = await self.mutex_set(MutexSetArgs(
+                owner_app=self.chassis.app[:sz.APP_NAME_MAX_LEN],
+                owner_cmp=TID_MUTEX_OWNER_CMP,
+                ns=TID_MUTEX_NS,
+                key=TID_MUTEX_KEY,
+                value=f"{self.chassis.host}/{self.chassis.instance_id}"[:sz.MUTEX_VALUE_MAX_LEN],
+                timeout=self._tid_lease_sec,
+                description="TID sweep"))
+        except AzosError as err:
+            if err.src == 429: return  # another process is sweeping now
+            raise
+
+        if mutex is None: return  # can not set mutexes now, e.g. shutting down
+
+        try:
+            await self._tid_sweep()
+        finally:
+            await self.mutex_release(mutex)
+
+    async def _tid_sweep(self) -> None:
+        """
+        One full TID sweep: phase 1 reaps abandoned slices batch by batch, then phase 2 stamps all live tasks
+        page by page (keyset by gdid from 0), each batch/page in its own short transaction. Stops early on shutdown
+        """
         started = perf_counter()
+
+        reaped = 0
+        while self.is_daemon_active:
+            got = await self._tid_reap_slices()
+            reaped += got
+            if got < self._tid_batch_size: break
+
+        examined, cursor = 0, 0
         stamped: dict[int, int] = {}
-        reaped = await self._tid_reap_slices()
-        examined = await self._tid_stamp_batch(stamped) if self.is_daemon_active else 0
+        while self.is_daemon_active:
+            got, cursor = await self._tid_stamp_page(cursor, stamped)
+            examined += got
+            if got < self._tid_batch_size: break
 
         elapsed_ms = (perf_counter() - started) * 1000
         if examined or reaped or stamped:
-            self._log.info(f"TID cycle: examined={examined} stamped={stamped} reaped={reaped} in {elapsed_ms:.2f} ms")
+            self._log.info(f"TID sweep: examined={examined} stamped={stamped} reaped={reaped} in {elapsed_ms:.2f} ms")
 
     async def _tid_reap_slices(self) -> int:
         """Phase 1: fails/retries one bounded batch of abandoned in-flight slices; returns the count reaped"""
         assert self._pgc is not None
-        host = self.chassis.host[:sz.ENTITY_ID_MAX_LEN]
+        host = self.chassis.host[:sz.HOST_MAX_LEN]
         now = Ambient.utc_now()
         async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
             async with conn.transaction():
@@ -826,23 +991,24 @@ class PgSGAMemory(SGAMemory):
             self._log.info(f"TID reaped abandoned slice {row['gdid']} of task {row['g_task']} -> {row['status']}")
         return len(rows)
 
-    async def _tid_stamp_batch(self, stamped: dict[int, int]) -> int:
+    async def _tid_stamp_page(self, cursor: int, stamped: dict[int, int]) -> tuple[int, int]:
         """
-        Phase 2: evaluates and stamps one page of tasks in one short transaction.
-        Returns the page size (a size below the batch size means the end of the key space, so the cursor wraps).
+        Phase 2: evaluates and stamps one page of tasks after `cursor` (gdid) in one short transaction.
+        Returns the page size and the next cursor (a size below the batch size means the end of the key space).
         """
         assert self._pgc is not None
-        host = self.chassis.host[:sz.ENTITY_ID_MAX_LEN]
+        host = self.chassis.host[:sz.HOST_MAX_LEN]
         now = Ambient.utc_now()  # one `now` per batch: used both to evaluate and to stamp
         async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
             async with conn.transaction():
                 await conn.execute(f"SET LOCAL statement_timeout = {int(self._tid_statement_ms)}")
-                rows = await conn.fetch(*bind(SQL_TID_TASK_PAGE, cursor=self._tid_cursor, batch=self._tid_batch_size))
+                rows = await conn.fetch(*bind(SQL_TID_TASK_PAGE, cursor=cursor, batch=self._tid_batch_size))
                 for row in rows:
                     verdict = evaluate_task(
                         status=row["status"], mode=row["mode"], now=now,
                         sd_utc=row["sd_utc"], ed_utc=row["ed_utc"],
                         has_antecedent=row["g_antecedent"] is not None, ant_status=row["ant_status"],
+                        ant_inflight=row["ant_inflight"],
                         antecedent_success=row["antecedent_success"],
                         n=row["n"], s=row["s"], f=row["f"], r=row["r"], x=row["x"], rc=row["rc"],
                         grace=self._tid_grace)
@@ -859,11 +1025,7 @@ class PgSGAMemory(SGAMemory):
                         f"[{verdict.rule}] `{verdict.msg}` N={row['n']} S={row['s']} F={row['f']} "
                         f"R={row['r']} X={row['x']} C={row['c']}")
 
-        if len(rows) < self._tid_batch_size:
-            self._tid_cursor = 0
-        else:
-            self._tid_cursor = rows[-1]["gdid"]
-        return len(rows)
+        return len(rows), (rows[-1]["gdid"] if rows else cursor)
 
     @override
     async def task_list(self, filter: Filter) -> list[TaskInfo]:
@@ -954,6 +1116,8 @@ class PgSGAMemory(SGAMemory):
         """
         Inserts the task in CREATED status (0) and all its slices (status 0, `seq` = 0..N-1) in one transaction
         (memory.tasks.prd.md §5.4). The TID moves the task into RUNNING once its start date/antecedent allow.
+        Raises `AzosError(src=409)` if a task with this `ctag` already exists; a racing create of the same `ctag` waits for the
+        other transaction and then fails or succeeds depending on its outcome.
         Returns None if the system can not create tasks now, e.g. shutting down.
         """
         if not self.is_daemon_active or self._pgc is None or self._gdid is None:
@@ -962,12 +1126,11 @@ class PgSGAMemory(SGAMemory):
         now = Ambient.utc_now()
         host = self.chassis.host[:sz.HOST_MAX_LEN]
         g_task = self._gdid.generate("sga::tbl_task")
-        ctag = str(uuid4())
 
         task_stmt = bind(
             SQL_TASK_INSERT,
             gdid=g_task,
-            ctag=ctag,
+            ctag=args.ctag,
             title=args.title,
             app=args.app,
             cmp=args.component,
@@ -1006,15 +1169,25 @@ class PgSGAMemory(SGAMemory):
         ]
 
         with _db_guard("task_create"):
-            async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
-                async with conn.transaction():
-                    await conn.execute(*task_stmt)
-                    # all slice statements share the same compiled SQL text, only args differ
-                    await conn.executemany(slice_stmts[0][0], [stmt[1:] for stmt in slice_stmts])
+            try:
+                async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
+                    async with conn.transaction():
+                        await conn.execute(*task_stmt)
+                        # all slice statements share the same compiled SQL text, only args differ
+                        await conn.executemany(slice_stmts[0][0], [stmt[1:] for stmt in slice_stmts])
+            except asyncpg.exceptions.UniqueViolationError as cause:
+                if cause.constraint_name != TASK_CTAG_CONSTRAINT: raise  # type: ignore
+                raise AzosError(
+                    message=f"Task with ctag=`{args.ctag}` already exists",
+                    topic="sgamemory",
+                    frm=f"task_create(ctag=`{args.ctag}`)",
+                    src=409,
+                    status_code=409,
+                ) from cause
 
-        self._log.info(f"Created task {g_task} ctag={ctag} `{args.title}` for {args.app}:{args.component} "
+        self._log.info(f"Created task {g_task} ctag={args.ctag} `{args.title}` for {args.app}:{args.component} "
                        f"with {len(slice_stmts)} slice(s)")
-        return TaskHandle(g_task=g_task, ctag=ctag)
+        return TaskHandle(g_task=g_task, ctag=str(args.ctag))
 
     def _next_acquire_skip(self) -> int:
         """Returns the acquire spread skip for this call and advances the per-process rotation 0..spread-1"""
@@ -1045,48 +1218,81 @@ class PgSGAMemory(SGAMemory):
         return _split_acquired(row) if row is not None else None
 
     @override
-    async def task_slice_release_failed(self, acquired: TaskAcquiredSlice, message: str, error: Exception) -> None:
+    async def task_slice_release_failed(self, acquired: TaskAcquiredSlice, message: str, error: Exception) -> int | None:
         """
         Releases the acquired slice as failed: RETRYING (120) if retries remain, otherwise FAILED (500), decided atomically
-        (memory.tasks.prd.md §5.1). The error is stored in the slice `result`.
-        A release of an attempt which is no longer current is logged and dropped (§7.3).
+        (memory.tasks.prd.md §5.1). The error is stored in the slice `result` as `{"error": dump_error_into_dict(error)}`
+        (structured, full disclosure, size limited).
+        Returns that status; a release of an attempt which is no longer current is logged and dropped returning None (§7.3).
         Unlike other calls this one does not require an active daemon (only a live connector), so that slices
         finishing during shutdown are not left to the abandoned slice reaper
         """
         if self._pgc is None:
-            return
+            return None
 
-        result = {"error": f"{error.__class__.__name__}: {error}" if error is not None else None}
-        await self._task_slice_release(SQL_TASK_SLICE_RELEASE_FAILED, acquired, message, result)
+        result = {"error": dump_error_into_dict(error, dump_level=100) if error is not None else None}
+        return await self._task_slice_release(SQL_TASK_SLICE_RELEASE_FAILED, acquired, message, result)
 
     @override
-    async def task_slice_release_success(self, acquired: TaskAcquiredSlice, message: str, result: dict | None) -> None:
+    async def task_slice_release_success(self, acquired: TaskAcquiredSlice, message: str, result: dict | None) -> int | None:
         """
-        Releases the acquired slice as SUCCEEDED (200, final) storing optional `result`.
-        A release of an attempt which is no longer current is logged and dropped (memory.tasks.prd.md §7.3).
+        Releases the acquired slice as SUCCEEDED (200, final) storing optional `result`, returns that status.
+        A release of an attempt which is no longer current is logged and dropped returning None (memory.tasks.prd.md §7.3).
         Unlike other calls this one does not require an active daemon (only a live connector), so that slices
-        finishing during shutdown are not left to the abandoned slice reaper
+        finishing during shutdown are not left to the abandoned slice reaper.
+
+        A `result` which the DB can not store is an implementation bug of the slice code, nothing to retry: it is over the
+        size limit, not JSON serializable, or has NaN/Infinity, NUL or lone surrogate characters. The result is never altered
+        silently: clean such text up front with `azos.utils.sanitize_storable_text`. The slice is
+        FAILED (500) permanently storing `{"error": {...}, "snippet": "<head> ... <tail>"}` and `AzosError` 500 is raised.
+        The slice executor should log it as CRITICAL correlated by the task ctag and move on, e.g.::
+
+            log = LogStrand("slice-executor", rel=str(acquired.task.ctag))
+            except AzosError as err:
+                log.critical(f"Slice {acquired.slice.gdid} failed permanently", exc_info=err,
+                             extra={"g_task": acquired.task.gdid, "g_slice": acquired.slice.gdid,
+                                    "error": dump_error_into_dict(err)})
         """
         if self._pgc is None:
-            return
+            return None
 
-        await self._task_slice_release(SQL_TASK_SLICE_RELEASE_SUCCESS, acquired, message, result)
+        try:
+            return await self._task_slice_release(SQL_TASK_SLICE_RELEASE_SUCCESS, acquired, message, result)
+        except AzosError as err:
+            if err.src != 400 or result is None: raise  # not a data error, or the result is not to blame
 
-    async def _task_slice_release(self, sql: str, acquired: TaskAcquiredSlice, message: str, result: dict | None) -> None:
+            cause = err.__cause__
+            too_large = (isinstance(cause, asyncpg.exceptions.CheckViolationError) and
+                         cause.constraint_name == SLICE_RESULT_MAXSIZE_CONSTRAINT)  # type: ignore
+            slc = acquired.slice
+            fail = AzosError(
+                message=f"Slice {slc.gdid} run #{slc.run_count} of task {slc.g_task} result "
+                        f"{'is over the size limit' if too_large else 'can not be stored'}: slice FAILED permanently",
+                topic="sgamemory", frm="task_slice_release_success", src=500)
+            fail.__cause__ = cause
+            status = await self._task_slice_release(
+                SQL_TASK_SLICE_RELEASE_FAILED_PERMANENTLY, acquired, "result too large" if too_large else "invalid result",
+                {"error": dump_error_into_dict(fail, dump_level=100), "snippet": _result_snippet(result)})
+            if status is None: return None  # stale: the slice was not failed by this call
+            raise fail from cause
+
+    async def _task_slice_release(self, sql: str, acquired: TaskAcquiredSlice, message: str, result: dict | None) -> int | None:
         """
-        Executes a guarded slice release statement, logging the outcome.
-        Transient DB errors (connection loss, failover/switchover, server shutdown, too many connections) are retried with
+        Executes a guarded slice release statement returning the resulting slice status, None = stale.
+        Logs only retries and a dropped stale release (see below).
+        Transient DB errors (see `_is_transient_db_error`: connection loss, failover/switchover, server shutdown etc.) are retried with
         additive back-off (`RELEASE_RETRY_DELAYS_SEC` + jitter) within `acquired_task_release_budget` seconds, then the last
         error leaks. Retrying is idempotent: the release guard (status 100 AND run_count) turns a retry of an attempt which
-        did commit (response lost) or which is no longer current into a no-op (logged as stale release)
+        did commit (response lost) or which is no longer current into a no-op. The two are told apart by
+        `SQL_TASK_SLICE_RELEASE_CONFIRM`: the former returns its committed status, the latter is logged as stale release.
+        (A committed 120 which was already re-acquired by then is reported as stale)
         """
         pgc = self._pgc
         assert pgc is not None
         slc = acquired.slice
-        stmt = bind(
-            sql, g_slice=slc.gdid, g_task=slc.g_task, run_count=slc.run_count,
-            now=Ambient.utc_now(), host=self.chassis.host[:sz.HOST_MAX_LEN],  # `now` = completion time, kept across retries
-            msg=message[:sz.TASK_STATUS_MSG_MAX_LEN] if message else None, result=result)
+        key = dict(g_slice=slc.gdid, g_task=slc.g_task, run_count=slc.run_count,
+                   now=Ambient.utc_now(), host=self.chassis.host[:sz.HOST_MAX_LEN])  # `now` = completion time, kept across retries
+        stmt = bind(sql, **key, msg=_status_msg(message), result=result)
 
         status = None
         started = monotonic()
@@ -1094,7 +1300,13 @@ class PgSGAMemory(SGAMemory):
             for attempt in count():
                 try:
                     async with pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
-                        status = await conn.fetchval(*stmt)
+                        try:
+                            status = await conn.fetchval(*stmt)
+                        except asyncpg.exceptions.ReadOnlySQLTransactionError:
+                            conn.terminate()  # connected to a demoted node: do not pool it, the retry must open a new connection
+                            raise
+                        if status is None and attempt > 0:  # did an earlier try commit, with its response lost?
+                            status = await conn.fetchval(*bind(SQL_TASK_SLICE_RELEASE_CONFIRM, **key))
                     break
                 except Exception as err:
                     if not _is_transient_db_error(err): raise
@@ -1104,11 +1316,12 @@ class PgSGAMemory(SGAMemory):
                                       f"failed (attempt {attempt + 1}), retrying in {delay:.1f} s: {err.__class__.__name__}: {err}")
                     await asyncio.sleep(delay)
 
+        # A normal release is not logged here (symmetric with acquire): the slice executor logs slice outcomes.
+        # Only storage events invisible to the caller are logged: retries above and a dropped stale release
         if status is None:
             self._log.warning(f"Dropped stale release of slice {slc.gdid} run #{slc.run_count} of task {slc.g_task} "
                               f"ctag={slc.ctag}: the attempt is no longer current")
-        else:
-            self._log.info(f"Released slice {slc.gdid} run #{slc.run_count} of task {slc.g_task} ctag={slc.ctag} -> {status}")
+        return status
 
     @override
     async def task_set_bad_request(self, handle: TaskHandle, message: str, data: dict | None = None) -> bool:
@@ -1126,6 +1339,28 @@ class PgSGAMemory(SGAMemory):
         """
         return await self._task_terminate(SQL_TASK_KILL, "kill", handle, message, data)
 
+    @override
+    async def task_slice_reset(self, handle: TaskSliceHandle, message: str) -> bool:
+        """
+        Moves a FAILED (500) slice of a running MANUAL task back to RETRYING (120): one more execution (see `SGAMemory`).
+        Not refused past the task `end_utc` (then the TID stamps the task 600 instead, as no new work is handed out)
+        """
+        if not self.is_daemon_active or self._pgc is None:
+            return False
+
+        with _db_guard("task_slice_reset"):
+            async with self._pgc.get_connection(SGA_MEMORY_POOL_NAME) as conn:
+                was = await conn.fetchval(*bind(
+                    SQL_TASK_SLICE_RESET, g_slice=handle.g_slice, g_task=handle.g_task,
+                    now=Ambient.utc_now(), host=self.chassis.host[:sz.HOST_MAX_LEN],
+                    msg=_status_msg(message)))
+
+        if was is None:
+            return False
+
+        self._log.info(f"Slice {handle.g_slice} of task {handle.g_task} ctag={handle.ctag} reset for rerun: `{message}`")
+        return True
+
     async def _task_terminate(self, sql: str, what: str, handle: TaskHandle, message: str, data: dict | None) -> bool:
         """Executes a guarded task-level terminal statement; slices are not touched"""
         if not self.is_daemon_active or self._pgc is None:
@@ -1136,7 +1371,7 @@ class PgSGAMemory(SGAMemory):
                 was = await conn.fetchval(*bind(
                     sql, gdid=handle.g_task,
                     now=Ambient.utc_now(), host=self.chassis.host[:sz.HOST_MAX_LEN],
-                    msg=message[:sz.TASK_STATUS_MSG_MAX_LEN] if message else None, data=data))
+                    msg=_status_msg(message), data=data))
 
         if was is None:
             return False
@@ -1148,10 +1383,3 @@ class PgSGAMemory(SGAMemory):
 
     #endregion
 
-    # Dima todo:
-    # 1. Check all SGAMemoryStructure for alignment of fields with DB, e.g. is "ctag" returned with handle
-    # 2. Check all methods Availability in SGAMemory first
-    # 3. Analyze state machine yet again, e.g. what happens if task is killed while slice is being processed, etc.
-    # 4. Do we need slice invariants (e.g. when max retry count is reached?)
-    # 5. Revise Task and task slice indexing - remove duplicate indexes
-    # 6. Implement methods above including invariants insurance

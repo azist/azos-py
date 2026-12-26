@@ -5,9 +5,20 @@ Copyright (C) 2020, 2026 Azist, MIT License
 
 """
 
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 #region Dates/Time
+def as_datetime(d: date) -> datetime:
+    """
+    Returns a `datetime` for a `date` or `datetime`: a plain `date` becomes a naive `datetime` at 00:00:00,
+    a `datetime` is returned as-is (keeping its time zone info). Treats `date` and `datetime` interchangeably
+    """
+    return d if isinstance(d, datetime) else datetime(d.year, d.month, d.day)
+
+def as_datetime_null(d: date | None) -> datetime | None:
+    """Null-tolerant `as_datetime()`: returns `None` for `None`."""
+    return None if d is None else as_datetime(d)
+
 def unzone(dt: datetime) -> datetime:
     """
     Drops time zone info from a datetime WITHOUT converting the wall-clock time,
@@ -109,6 +120,13 @@ def align_monday_null(dt: datetime | None) -> datetime | None:
 
 #region Strings
 
+def sanitize_storable_text(s: str) -> str:
+    """
+    Makes text storable in PgSQL `text`/`jsonb` (and encodable as UTF-8) by replacing the characters which are not with
+    their visible escapes: NUL -> `\\x00`, lone surrogates (e.g. of undecodable file names) -> `\\udcff`.
+    All other text, including valid non-ASCII characters, is returned unchanged.
+    """
+    return s.replace("\x00", "\\x00").encode("utf-8", "backslashreplace").decode("utf-8")
 
 #endregion
 

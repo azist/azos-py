@@ -24,12 +24,14 @@ Copyright (C) 2020 - 2026 Azist, MIT License
 from abc import abstractmethod
 from asyncio import Event
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from random import uniform
 from typing import Awaitable, Callable, override
+from uuid import UUID
 
 from azos.db.filters import Filter
 from azos.exceptions import Validol
+from azos.utils import as_datetime, unzone
 from azos.apm.log import LogStrand, LOG_CHANNEL_ANL
 from azos.chassis import AppChassis, AppComponent
 from azos.daemons import AsyncDaemon
@@ -149,11 +151,20 @@ class TaskDetailedInfo(TaskInfo):
 
 
 
+def _utc_after(end: date, start: date) -> bool:
+    """
+    True if UTC `end` > `start` (date/datetime interchangeable, a plain date = 00:00:00; naive = UTC).
+    Also True when either is not a date: `is_utc_date` has already reported that, so this check does not pile on
+    """
+    if not isinstance(end, date) or not isinstance(start, date): return True
+    return unzone(as_datetime(end)) > unzone(as_datetime(start))
+
+
 @dataclass(frozen=True, slots=True)
 class TaskCreateArgs:
     """
-    Arguments to create task, upon creation the system assigns a unique g_task and ctag trace id to the task, which
-     are returned in `TaskHandle`
+    Arguments to create task, upon creation the system assigns a unique g_task to the task, which is returned in `TaskHandle`
+    along with the `ctag` supplied here
     """
 
     @dataclass(frozen=True, slots=True)
@@ -175,6 +186,16 @@ class TaskCreateArgs:
                 .test('Args must be a dict within entry count limit', lambda v: isinstance(v.target.args, dict) and len(v.target.args) <= sz.TASK_ARGS_MAX_ENTRY_COUNT) \
                 .throw()
 
+
+    ctag: UUID
+    """
+    Unique id of this task supplied by the caller: the log correlation tag and the idempotency key of `task_create`.
+    A second create with the same `ctag` fails with `AzosError(src=409)`, so a create call which failed with an unknown outcome
+    (e.g. a lost DB connection) can be safely repeated:
+      - generate it ONCE before the first attempt (`uuid4()`) and pass the same value on every retry;
+      - if the caller itself may crash and restart, save it first or derive it, e.g. `uuid5(ns, f"{file_id}:{run_no}")`. Include a
+        run number: a failed task is rerun as a NEW task which needs a new `ctag`.
+    """
 
     title: str
     """Task title used for admin/UI"""
@@ -215,7 +236,8 @@ class TaskCreateArgs:
 
     g_antecedent: int | None
     """
-    Optional task which acts as a guard that prevents execution of this one until it is completed (any terminal status).
+    Optional task which acts as a guard that prevents execution of this one until it is completed (any terminal status)
+    and none of its slices are still being executed (a failed/killed task may have slices in flight for a while).
     This task will start execution when SD/ED allows AND the antecedent task is completed in an acceptable way (see antecedent_success).
     If antecedent task is deleted then this task will not execute and becomes stale (600)
     """
@@ -252,13 +274,14 @@ class TaskCreateArgs:
 
     def __post_init__(self):
         Validol(self) \
+          .test('ctag must be a non-zero UUID', lambda v: isinstance(v.target.ctag, UUID) and v.target.ctag.int != 0) \
           .is_str('title', True, 1, sz.TASK_TITLE_MAX_LEN) \
           .is_str('app', True, 1, sz.APP_NAME_MAX_LEN) \
           .is_str('component', True, 1, sz.APP_COMPONENT_MAX_LEN) \
           .is_int('nice', True, sz.TASK_NICE_MIN, sz.TASK_NICE_MAX) \
-          .is_date('start_utc', True) \
-          .is_date('end_utc', True) \
-          .test('End date must greater than start date', lambda v: v.target.end_utc > v.target.start_utc) \
+          .is_utc_date('start_utc', True) \
+          .is_utc_date('end_utc', True) \
+          .test('End date must greater than start date', lambda v: _utc_after(v.target.end_utc, v.target.start_utc)) \
           .test('Mode must be 0 (autofail) or 100 (manual)', lambda v: v.target.mode in (0, 100)) \
           .is_int('retry_limit', True, 0, sz.TASK_SLICE_MAX_RETRIES) \
           .is_int('slice_timeout_sec', True, 1, sz.TASK_SLICE_TIMEOUT_MAX_SEC) \
@@ -497,16 +520,23 @@ class RamSlotSetArgs:
 class RamSlotGetArgs:
     ns:  str  #pk
     key: str  #pk
+    gdid: int | None = None
+    """
+    Optional slot version check. None or 0 = any version (match by [ns, key] only); otherwise get/delete
+    only match the slot if its current gdid equals this value (every `ram_slot_set` writes a new gdid)
+    """
 
     def __post_init__(self):
         Validol(self) \
           .is_str('ns', True, 1, sz.NS_NAME_MAX_LEN) \
           .is_str('key', True, 1, sz.SLOT_KEY_MAX_LEN) \
+          .is_int('gdid', False, 0) \
           .throw()
 
 
 @dataclass(frozen=True, slots=True)
 class RamSlotData:
+    gdid: int   # Slot version: a new gdid is written by every `ram_slot_set`
     ns: str  #pk
     key:   str  #pk
     value: dict
@@ -539,7 +569,7 @@ class SGAMemory(AsyncDaemon):
         # Consecutive failures of one system step tolerated (logged as WARNING) before the error is leaked
         self._max_step_failures = min(100, max(1, config.as_int('max_step_failures') or 5))
         self._step_failures: dict[str, int] = {}
-        self._failed_step: str | None = None  # name of the step whose leaked error is held in `daemon_failure`
+        self._failed_steps: set[str] = set()  # steps which leaked an error into `daemon_failure` and have not recovered yet
 
     @property
     @override
@@ -548,51 +578,61 @@ class SGAMemory(AsyncDaemon):
 
     # Each system step runs guarded by `_run_step`: temporary errors are logged and retried on the next cycle,
     # permanent errors (see `_is_permanent_error`) or `max_step_failures` consecutive failures are leaked to the base
-    # daemon loop which logs them as CRITICAL and records `daemon_failure` (the loop keeps running)
+    # daemon loop which logs them as CRITICAL and records `daemon_failure` (the loop keeps running).
+    # Steps are isolated: a leaked error is held until all other steps have run, e.g. a broken slot cleanup must not stop
+    # task processing. One error is re-raised as-is, several as an `ExceptionGroup`
     @override
     async def do_work(self, stop_event: Event) -> None:
         if stop_event.is_set(): return
 
-        if self._drop_expired_mutexes:
-            await self._run_step("drop_expired_mutexes", self.drop_expired_mutexes)
-
-        if self._drop_expired_slots:
-          if await self._random_delay(stop_event, 1.0, 3.5): return
-          await self._run_step("drop_expired_slots", self.drop_expired_slots)
-
+        steps: list[tuple[str, Callable[[], Awaitable[None]]]] = []
+        if self._drop_expired_mutexes: steps.append(("drop_expired_mutexes", self.drop_expired_mutexes))
+        if self._drop_expired_slots: steps.append(("drop_expired_slots", self.drop_expired_slots))
         # this is a TaskInvariantDaemon-like work, but we do it here for simplicity and to avoid another daemon
-        if self._ensure_task_invariants:
-          if await self._random_delay(stop_event, 1.0, 3.5): return
-          await self._run_step("ensure_task_invariants", self.ensure_task_invariants)
+        if self._ensure_task_invariants: steps.append(("ensure_task_invariants", self.ensure_task_invariants))
+
+        errors: list[Exception] = []
+        for i, (name, step) in enumerate(steps):
+            if i > 0 and await self._random_delay(stop_event, 1.0, 3.5): break  # stopping
+            try:
+                await self._run_step(name, step)
+            except Exception as err:
+                errors.append(err)
+
+        if len(errors) == 1: raise errors[0]
+        if errors: raise ExceptionGroup("Multiple SGA memory system steps failed", errors)
 
     async def _run_step(self, name: str, step: Callable[[], Awaitable[None]]) -> None:
         """
         Runs one system step tolerating temporary failures: an error is logged as WARNING and swallowed unless
         it is permanent or the step has failed `max_step_failures` times in a row, then it is re-raised
         (and the counter restarts so a sustained outage escalates once per `max_step_failures` cycles).
-        A successful run resets the counter and, if this very step is the one whose error is held in `daemon_failure`,
-        clears it (a success of another step does not clear a failure it did not cause).
+        A successful run resets the counter. `daemon_failure` is cleared once every step which leaked an error has
+        succeeded again (a success of another step does not clear a failure it did not cause).
         """
         try:
             await step()
         except Exception as err:
             if self._is_permanent_error(err):
-                self._failed_step = name
+                self._failed_steps.add(name)
                 raise
             cnt = self._step_failures.get(name, 0) + 1
             if cnt >= self._max_step_failures:
                 self._step_failures[name] = 0
-                self._failed_step = name
+                self._failed_steps.add(name)
                 raise
             self._step_failures[name] = cnt
             self._log.warning(f"{name} failed ({cnt}/{self._max_step_failures}): {err.__class__.__name__}: {err}")
             return
 
         was = self._step_failures.pop(name, 0)
-        if self._failed_step == name:
-            self._failed_step = None
-            self.clear_daemon_failure()
-            self._log.info(f"{name} recovered, daemon failure cleared")
+        if name in self._failed_steps:
+            self._failed_steps.remove(name)
+            if self._failed_steps:
+                self._log.info(f"{name} recovered, still failing: {', '.join(sorted(self._failed_steps))}")
+            else:
+                self.clear_daemon_failure()
+                self._log.info(f"{name} recovered, daemon failure cleared")
         elif was:
             self._log.info(f"{name} recovered after {was} consecutive failure(s)")
 
@@ -662,6 +702,8 @@ class SGAMemory(AsyncDaemon):
         Creates a new task in SGA. Returns a handle to the task or None if the system is shutting down.
         The task is created in CREATED state (0) and is not eligible for execution until the task invariant daemon moves it
         into RUNNING (100) once its start date arrives and its antecedent (if any) allows (memory.tasks.prd.md §4.1).
+        Throws `AzosError(src=409)` creating nothing if a task with the same `args.ctag` already exists: when retrying a create with
+        an unknown outcome this means that the earlier call did succeed. Get that task using `task_list` filtered by `ctag`.
         """
 
     @abstractmethod
@@ -680,22 +722,28 @@ class SGAMemory(AsyncDaemon):
         """
 
     @abstractmethod
-    async def task_slice_release_failed(self, acquired: TaskAcquiredSlice, message: str, error: Exception) -> None:
+    async def task_slice_release_failed(self, acquired: TaskAcquiredSlice, message: str, error: Exception) -> int | None:
         """
         Releases the slice back to SGA and marks it as failed. The outcome is decided atomically: if retries remain
         (`run_count <= task.retry_limit`) the slice goes to RETRYING (120) and is re-acquirable after back-off,
         otherwise it goes to permanently FAILED (500). The task status is NOT set here - it is stamped
         asynchronously by the task invariant daemon.
         A release for an attempt that is no longer current (the slice was reaped as abandoned and re-acquired) is ignored.
+        Returns the resulting slice status: RETRYING (120) or FAILED (500), or None if the release was not applied (ignored as
+        above, or the memory is closed), so the slice executor can log the actual outcome.
         See memory.tasks.prd.md sections 5.1 and 7.3.
         """
 
     @abstractmethod
-    async def task_slice_release_success(self, acquired: TaskAcquiredSlice, message: str, result: dict | None) -> None:
+    async def task_slice_release_success(self, acquired: TaskAcquiredSlice, message: str, result: dict | None) -> int | None:
         """
         Releases the slice back to SGA and marks it as completed successfully, so that it can stop being considered
         for future work. The result is set on a slice level if any.
+        A result which can not be stored (over the size limit, not JSON serializable, NaN, NUL or lone surrogate characters) is an
+        implementation bug of the slice code: the slice is permanently FAILED (500) and `AzosError` 500 is raised.
         A release for an attempt that is no longer current is ignored (memory.tasks.prd.md section 7.3).
+        Returns the resulting slice status SUCCEEDED (200), or None if the release was not applied (ignored as above, or the
+        memory is closed): the result was then NOT stored.
         """
 
     @abstractmethod
@@ -716,7 +764,20 @@ class SGAMemory(AsyncDaemon):
         slices are not touched: slices not started stay as-is, in-flight ones finish without affecting the task.
         `message` is a short summary stored (truncated to `TASK_STATUS_MSG_MAX_LEN`) as the status message;
         optional `data` is stored in the task `status_data`.
-        Returns True if the task was changed, False if it does not exist or is already terminal.
+        Returns True if the task was changed, False if it does not exist, is already terminal, or the memory is not active.
+        """
+
+    @abstractmethod
+    async def task_slice_reset(self, handle: TaskSliceHandle, message: str) -> bool:
+        """
+        Admin rerun of a permanently FAILED (500) slice of a MANUAL mode task which is still running (100/120): moves the
+        slice back to RETRYING (120) so it is acquired again after the normal retry back-off. `run_count` is kept (it is the
+        release guard of an attempt), so the reset grants exactly ONE more execution: if it fails again the slice is 500 at
+        once and the admin either resets it again or kills the task (`task_kill`). `message` is stored (truncated to
+        `TASK_STATUS_MSG_MAX_LEN`) as the slice status message; the previous slice `result` (error) is kept until the next release.
+        The reset is NOT refused past the task `end_utc`, but it is then too late: acquire hands out no new work past `end_utc`,
+        so with no failed slices left the TID stamps the task STALE (600).
+        Returns True if the slice was reset, False if it does not exist, is not 500, or its task is not a running manual task.
         """
     #endregion
 
@@ -742,7 +803,8 @@ class SGAMemory(AsyncDaemon):
     @abstractmethod
     async def mutex_release(self, handle: MutexHandle) -> bool | None:
         """
-        Releases the mutex. True if it was released, False if not found/already released.
+        Releases the mutex. True if it was released, False if not found/already released, None if the memory is closed.
+        Works during shutdown too (unlike `mutex_set`), so that held mutexes are given back instead of lingering until they expire.
         """
     #endregion
 
@@ -761,10 +823,13 @@ class SGAMemory(AsyncDaemon):
 
     @abstractmethod
     async def ram_slot_get(self, args: RamSlotGetArgs) -> RamSlotData | None:
-        """Returns the RAM slot record or None if not found"""
+        """
+        Returns the RAM slot record or None if not found (or `args.gdid` is non-zero and does not match).
+        Throws `AzosError(src=503)` if the memory is not active (not started or shutting down), as the answer is then unknown
+        """
 
     @abstractmethod
     async def ram_slot_delete(self, args: RamSlotGetArgs) -> bool:
-        """Deletes the RAM slot record. Returns True if deleted, False if not found"""
+        """Deletes the RAM slot record. Returns True if deleted, False if not found (or `args.gdid` is non-zero and does not match)"""
     #endregion
 
