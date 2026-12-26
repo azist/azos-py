@@ -856,9 +856,17 @@ class PgSGAMemory(SGAMemory):
         Gets the RAM slot record by [ns, key]. Returns None if the slot does not exist
         or has already expired. When `args.gdid` is set (non-zero), also returns None if the slot
         was replaced since (its current gdid differs).
+        Raises `AzosError(src=503)` when the memory is not active (not started or shutting down): whether the slot exists is
+        then unknown, and None would wrongly mean that it does not.
         """
         if not self.is_daemon_active or self._pgc is None:
-            return None
+            raise AzosError(
+                message="SGA memory is not active: can not read slots",
+                topic="sgamemory",
+                frm=f"ram_slot_get(ns=`{args.ns}`, key=`{args.key}`)",
+                src=503,
+                status_code=503,
+            )
 
         now = Ambient.utc_now()
         with _db_guard("ram_slot_get", "slot"):

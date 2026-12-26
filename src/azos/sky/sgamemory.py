@@ -764,7 +764,7 @@ class SGAMemory(AsyncDaemon):
         slices are not touched: slices not started stay as-is, in-flight ones finish without affecting the task.
         `message` is a short summary stored (truncated to `TASK_STATUS_MSG_MAX_LEN`) as the status message;
         optional `data` is stored in the task `status_data`.
-        Returns True if the task was changed, False if it does not exist or is already terminal.
+        Returns True if the task was changed, False if it does not exist, is already terminal, or the memory is not active.
         """
 
     @abstractmethod
@@ -823,7 +823,10 @@ class SGAMemory(AsyncDaemon):
 
     @abstractmethod
     async def ram_slot_get(self, args: RamSlotGetArgs) -> RamSlotData | None:
-        """Returns the RAM slot record or None if not found (or `args.gdid` is non-zero and does not match)"""
+        """
+        Returns the RAM slot record or None if not found (or `args.gdid` is non-zero and does not match).
+        Throws `AzosError(src=503)` if the memory is not active (not started or shutting down), as the answer is then unknown
+        """
 
     @abstractmethod
     async def ram_slot_delete(self, args: RamSlotGetArgs) -> bool:

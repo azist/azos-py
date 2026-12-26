@@ -10,6 +10,7 @@ import secrets
 import asyncpg
 import pytest
 
+from azos.daemons import DaemonStatus
 from azos.db.filters import Filter
 from azos.exceptions import AzosError
 from azos.sky.pgsgamemory import PgSGAMemory
@@ -66,6 +67,24 @@ class TestPgSGAMemorySlot(PgSGAMemoryTestHarness):
             await mem.ram_slot_set(_args())
             assert await mem.ram_slot_get(_key(key="nope")) is None
             assert await mem.ram_slot_get(_key(ns="nope")) is None
+        self.run(body)
+
+
+    def test_get_inactive_01(self):
+        """Get on a memory which is stopping or closed raises 503 (the answer is unknown) instead of returning None"""
+        async def body(mem: PgSGAMemory):
+            args = RamSlotGetArgs(ns="ns1", key="k1")
+            mem._daemon_status = DaemonStatus.STOPPING
+            with pytest.raises(AzosError) as e:
+                await mem.ram_slot_get(args)
+            assert e.value.src == 503 and e.value.status_code == 503
+            mem._daemon_status = DaemonStatus.RUNNING
+            assert await mem.ram_slot_get(args) is None  # active: None = does not exist
+
+            await mem.__aexit__(None, None, None)
+            with pytest.raises(AzosError) as e:
+                await mem.ram_slot_get(args)
+            assert e.value.src == 503
         self.run(body)
 
 
