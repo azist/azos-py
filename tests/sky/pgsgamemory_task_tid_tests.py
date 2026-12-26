@@ -493,6 +493,35 @@ class TestPgSGAMemoryTaskTid(PgSGAMemoryTestHarness):
         self.run(body)
 
 
+    def test_mutex_released_on_shutdown_01(self):
+        """
+        A real daemon stop in the middle of a sweep: the sweep ends early, the stop waits for it, and the mutex is given back
+        rather than left until its lease ends. No new mutex can be set while stopping
+        """
+        async def body(mem: PgSGAMemory):
+            pgc = mem._pgc
+            await mem.__aexit__(None, None, None)   # restart with only the TID step on
+            mem._ensure_task_invariants = True
+            entered, seen = asyncio.Event(), {}
+
+            async def sweep():
+                seen["held"] = await self.count(mem, "tbl_mutex")
+                entered.set()
+                while mem.is_daemon_active: await asyncio.sleep(0.005)
+                seen["set"] = await mem.mutex_set(MutexSetArgs(owner_app="a", owner_cmp="c", ns="n", key="k", value="v",
+                                                               timeout=60, description="d"))
+
+            mem._tid_sweep = sweep  # type: ignore[method-assign]
+            await mem.__aenter__()
+            assert mem._pgc is pgc
+            await asyncio.wait_for(entered.wait(), 10)
+            await mem.__aexit__(None, None, None)
+            assert seen == {"held": 1, "set": None}
+            assert await self.count(mem, "tbl_mutex") == 0
+            assert mem.daemon_failure is None
+        self.run(body)
+
+
     def test_lease_config_01(self):
         """`tid_lease_sec` defaults to 60 and is clamped to 60..3600"""
         for cfg, expect in (({}, 60.0), ({"tid_lease_sec": 10}, 60.0), ({"tid_lease_sec": 300}, 300.0),

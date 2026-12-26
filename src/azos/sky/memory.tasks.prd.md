@@ -308,7 +308,7 @@ Every process runs `ensure_task_invariants` on its daemon cycle (jittered). Each
 1. Takes the SGA mutex `[sga, tid]` (`mutex_set`, timeout `tid_lease_sec`). If another process holds it (429) the run does nothing.
 2. **Phase 1 – slice reaper** (§5.3), batch by batch until a short batch.
 3. **Phase 2 – task stamping**, a **full sweep** of all live tasks page by page (§6.2) until a short page.
-4. Releases the mutex in `finally` (also when the sweep fails).
+4. Releases the mutex in `finally` (also when the sweep fails or is ended early by shutdown: `mutex_release` works while the daemon is stopping).
 
 Every batch/page is its own short transaction, so an aborted sweep is safe and the next run redoes it from the start. The run checks
 for shutdown between batches/pages, so stop is prompt.

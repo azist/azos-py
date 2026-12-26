@@ -789,7 +789,8 @@ class SGAMemory(AsyncDaemon):
     @abstractmethod
     async def mutex_release(self, handle: MutexHandle) -> bool | None:
         """
-        Releases the mutex. True if it was released, False if not found/already released.
+        Releases the mutex. True if it was released, False if not found/already released, None if the memory is closed.
+        Works during shutdown too (unlike `mutex_set`), so that held mutexes are given back instead of lingering until they expire.
         """
     #endregion
 

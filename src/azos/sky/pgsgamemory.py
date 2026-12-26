@@ -735,9 +735,11 @@ class PgSGAMemory(SGAMemory):
     @override
     async def mutex_release(self, handle: MutexHandle) -> bool | None:
         """
-        Releases the mutex. True if it was released, False if not found/already released.
+        Releases the mutex. True if it was released, False if not found/already released, None if the memory is closed.
+        Like slice release, this does not require an active daemon (only a live connector), so that mutexes held during
+        shutdown (e.g. by a TID sweep in progress) are given back at once instead of lingering until they expire
         """
-        if not self.is_daemon_active or self._pgc is None:
+        if self._pgc is None:
             return None
 
         with _db_guard("mutex_release", "mutex"):

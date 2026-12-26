@@ -132,6 +132,16 @@ class TestPgSGAMemoryMutex(PgSGAMemoryTestHarness):
         self.run(body)
 
 
+    def test_release_after_close_01(self):
+        """Once the memory is closed a release is a no-op returning None"""
+        async def body(mem: PgSGAMemory):
+            h = await mem.mutex_set(_args())
+            await mem.__aexit__(None, None, None)
+            assert await mem.mutex_release(h) is None
+            assert await self.count(mem, "tbl_mutex") == 1
+        self.run(body)
+
+
     def test_drop_expired_01(self):
         """The drop cycle removes only expired mutexes"""
         async def body(mem: PgSGAMemory):
