@@ -1,6 +1,6 @@
 """
 Integration tests of slice release (memory.tasks.prd.md §5.1, §7.3): success, atomic 120/500 failure classification
-by `retry_limit`, the release guard (status 100 AND run_count) and oversized results
+by `retry_limit`, the release guard (status 100 AND run_count), oversized and invalid results
 
 Copyright (C) 2020 - 2026 Azist, MIT License
 """
@@ -12,7 +12,7 @@ import asyncpg
 import pytest
 
 import azos.sky.constraints as sz
-from azos.exceptions import AzosError
+from azos.exceptions import AzosError, dump_error_into_dict
 from azos.sky.pgsgamemory import PgSGAMemory
 
 from pgsgamemory_harness import PgSGAMemoryTestHarness
@@ -201,6 +201,52 @@ class TestPgSGAMemoryTaskRelease(PgSGAMemoryTestHarness):
             await mem.task_slice_release_success(acq, "big", {"blob": secrets.token_hex(200_000)})  # no raise
             row = await self.slice_row(mem, acq.slice.gdid)
             assert row["status"] == sz.SLICE_STATUS_SUCCEEDED and row["result"] == {"x": 1}
+        self.run(body)
+
+
+    @pytest.mark.parametrize("bad, in_snippet", [
+        ("a\x00b", "a\\u0000b"), ("f\udcff", "f\\udcff"), (float("nan"), "NaN"), ({1}, "{1}"), ({"\udcff"}, "\\udcff"),
+    ], ids=["nul", "surrogate", "nan", "not-json", "not-json-surrogate"])
+    def test_release_result_invalid_01(self, bad, in_snippet):
+        """A result which can not be stored fails the slice permanently at once, even with retries left, and raises 500"""
+        async def body(mem: PgSGAMemory):
+            await self.create_started(mem, slices=1, retry_limit=5)
+            acq = await self.acquire(mem)
+            with pytest.raises(AzosError) as e:
+                await mem.task_slice_release_success(acq, "ok", {"v": bad})
+            assert e.value.src == 500 and "can not be stored" in e.value.message
+            row = await self.slice_row(mem, acq.slice.gdid)
+            assert row["status"] == sz.SLICE_STATUS_FAILED and row["status_msg"] == "invalid result"
+            assert in_snippet in row["result"]["snippet"]
+            assert row["result"]["error"]["cause"]["type"].startswith("asyncpg.")
+        self.run(body)
+
+
+    @pytest.mark.parametrize("bad, escaped", [("\x00", "\\x00"), ("\udcff", "\\udcff")], ids=["nul", "surrogate"])
+    def test_release_bad_chars_in_text_01(self, bad, escaped):
+        """Bad characters in the message or the error never fail a release: they are stored escaped"""
+        async def body(mem: PgSGAMemory):
+            await self.create_started(mem, slices=2, retry_limit=1)
+            a, b = await self.acquire(mem), await self.acquire(mem)
+            await mem.task_slice_release_failed(a, f"m{bad}", ValueError(f"e{bad}"))
+            row = await self.slice_row(mem, a.slice.gdid)
+            assert row["status"] == sz.SLICE_STATUS_RETRYING and row["status_msg"] == f"m{escaped}"
+            assert row["result"]["error"]["msg"] == f"e{escaped}"
+
+            await mem.task_slice_release_success(b, bad * 64, {"x": 1})  # escapes make it longer: still fits the column
+            row = await self.slice_row(mem, b.slice.gdid)
+            assert row["status"] == sz.SLICE_STATUS_SUCCEEDED
+            assert row["status_msg"] == (escaped * 64)[:sz.TASK_STATUS_MSG_MAX_LEN]
+        self.run(body)
+
+
+    def test_kill_bad_chars_in_text_01(self):
+        """Task-level calls escape the message too; an error dump is always storable as status data"""
+        async def body(mem: PgSGAMemory):
+            h = await self.create_started(mem)
+            assert await mem.task_set_bad_request(h, "m\x00", dump_error_into_dict(ValueError("e\x00")))
+            t = await self.task_row(mem, h.g_task)
+            assert t["status_msg"] == "m\\x00" and t["status_data"]["msg"] == "e\\x00"
         self.run(body)
 
 

@@ -284,10 +284,17 @@ def test_release_budget_zero_no_retry_01(chassis, fake_clock):
 
 
 def test_release_permanent_error_no_retry_01(chassis, fake_clock):
-    """A check violation (e.g. result over 256 KB) is bad data: AzosError 400 at once, no retry"""
-    conn, err = _release(chassis, [asyncpg.exceptions.CheckViolationError("too big"), 200])
+    """A check violation is bad data: AzosError 400 at once, no retry"""
+    conn, err = _release(chassis, [asyncpg.exceptions.CheckViolationError("too big"), 200], success=False)
     assert isinstance(err, AzosError) and err.src == 400
     assert conn.calls == 1 and fake_clock["sleeps"] == []
+
+
+def test_release_success_bad_result_fails_permanently_01(chassis, fake_clock):
+    """A success release rejected as bad data is followed by one permanent failure release, then AzosError 500"""
+    conn, err = _release(chassis, [asyncpg.exceptions.UntranslatableCharacterError("nul"), 500])
+    assert isinstance(err, AzosError) and err.src == 500 and "can not be stored" in err.message
+    assert conn.calls == 2 and fake_clock["sleeps"] == []
 
 
 def test_release_stale_is_silent_01(chassis, fake_clock):

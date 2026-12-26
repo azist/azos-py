@@ -15,6 +15,7 @@ from azos.utils import (
     align_month_first, align_month_first_null,
     align_sunday, align_sunday_null,
     align_monday, align_monday_null,
+    sanitize_storable_text,
 )
 
 EST = timezone(timedelta(hours=-5))
@@ -65,7 +66,7 @@ def test_align_minutes_null():
 
 def test_every_function_has_null_variant():
     """Every public date function in utils has a _null twin covered here"""
-    public = {n for n in dir(utils) if callable(getattr(utils, n)) and not n.startswith("_") and n not in ("date", "datetime", "timedelta")}
+    public = {n for n in dir(utils) if callable(getattr(utils, n)) and not n.startswith("_") and n not in ("date", "datetime", "timedelta", "sanitize_storable_text")}
     base = {n for n in public if not n.endswith("_null")}
     assert {n + "_null" for n in base} == public - base
     covered = {f.__name__ for f, _ in PAIRS} | {"align_minutes"}
@@ -203,3 +204,19 @@ def test_align_week_crosses_month_and_year():
     assert align_monday(datetime(2026, 4, 1, 10)) == datetime(2026, 3, 30)
     assert align_sunday(datetime(2026, 1, 1, 10)) == datetime(2025, 12, 28)
     assert align_monday(datetime(2026, 1, 1, 10)) == datetime(2025, 12, 29)
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("", ""),
+    ("plain\n\ttext \\x00", "plain\n\ttext \\x00"),
+    ("\u00e9 \u0416 \U0001f600", "\u00e9 \u0416 \U0001f600"),
+    ("a\x00b", "a\\x00b"),
+    ("f\udcff.pdf", "f\\udcff.pdf"),
+    ("\ud800", "\\ud800"),
+])
+def test_sanitize_storable_text_01(text, expected):
+    """Only NUL and lone surrogates are escaped; the output is UTF-8 encodable and sanitizing it again changes nothing"""
+    got = sanitize_storable_text(text)
+    assert got == expected
+    got.encode("utf-8")
+    assert sanitize_storable_text(got) == got

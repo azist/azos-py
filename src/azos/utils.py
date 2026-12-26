@@ -120,6 +120,13 @@ def align_monday_null(dt: datetime | None) -> datetime | None:
 
 #region Strings
 
+def sanitize_storable_text(s: str) -> str:
+    """
+    Makes text storable in PgSQL `text`/`jsonb` (and encodable as UTF-8) by replacing the characters which are not with
+    their visible escapes: NUL -> `\\x00`, lone surrogates (e.g. of undecodable file names) -> `\\udcff`.
+    All other text, including valid non-ASCII characters, is returned unchanged.
+    """
+    return s.replace("\x00", "\\x00").encode("utf-8", "backslashreplace").decode("utf-8")
 
 #endregion
 

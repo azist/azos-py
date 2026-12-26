@@ -215,3 +215,27 @@ class TestSize:
     def test_hard_floor(self):
         d = dump_error_into_dict(_wrapped(), max_str_size=10)
         assert d == {"type": "AzosError", "msg": "wrapped"}
+
+
+class TestStorable:
+
+    def test_bad_chars_escaped(self):
+        """NUL and lone surrogates are escaped at any depth: message, azos details, cause, group items"""
+        try:
+            raise AzosError("m\x00", frm="f\udcff") from ExceptionGroup("g\x00", [ValueError("v\udcff")])
+        except AzosError as err:
+            d = dump_error_into_dict(err)
+        assert d["msg"] == "m\\x00" and d["azos"]["frm"] == "f\\udcff"
+        assert d["cause"]["msg"] == "g\\x00" and d["cause"]["group"][0]["msg"] == "v\\udcff"
+        text = json.dumps(d, ensure_ascii=False)
+        assert "\x00" not in text
+        text.encode("utf-8")
+
+    def test_hard_floor_escaped(self):
+        assert dump_error_into_dict(ValueError("\x00"), max_str_size=1)["msg"] == "\\x00"
+
+    def test_odd_values_become_text(self):
+        """Non-JSON values in AzosError fields do not break the dump"""
+        d = dump_error_into_dict(AzosError("m", topic={1}, src=float("nan")))  # type: ignore[arg-type]
+        assert d["azos"]["topic"] == "{1}" and d["azos"]["src"] == "nan" and d["azos"]["status_code"] == 500
+        json.dumps(d, allow_nan=False)

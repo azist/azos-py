@@ -713,6 +713,8 @@ class SGAMemory(AsyncDaemon):
         """
         Releases the slice back to SGA and marks it as completed successfully, so that it can stop being considered
         for future work. The result is set on a slice level if any.
+        A result which can not be stored (over the size limit, not JSON serializable, NaN, NUL or lone surrogate characters) is an
+        implementation bug of the slice code: the slice is permanently FAILED (500) and `AzosError` 500 is raised.
         A release for an attempt that is no longer current is ignored (memory.tasks.prd.md section 7.3).
         """
 

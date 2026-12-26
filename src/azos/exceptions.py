@@ -7,11 +7,12 @@ Copyright (C) 2023 Azist, MIT License
 from collections.abc import Callable, Sequence
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
+import math
 import os
 import traceback
 from typing import Any
 
-from azos.utils import as_datetime
+from azos.utils import as_datetime, sanitize_storable_text
 
 
 class AzosError(Exception):
@@ -140,7 +141,8 @@ _DUMP_LIMITS = (
 def dump_error_into_dict(err: BaseException, max_str_size: int = 8000, dump_level: int = 100) -> dict:
     """
     Dumps an exception into a JSON-ready dict (a DAG of str/int/None values, lists and dicts only, never cyclic),
-    e.g. to store it in a `jsonb` column or return it in an API response.
+    e.g. to store it in a `jsonb` column or return it in an API response. Characters which can not be stored (NUL, lone
+    surrogates) are escaped by `sanitize_storable_text`; values of other types (e.g. a non-int `AzosError.src`) become text.
 
     `max_str_size` is the approximate total length of all strings including key names (an estimate of the JSON size,
     not exact). When the dump does not fit, stack traces are progressively shrunk into `start ... end` snippets, then
@@ -155,10 +157,10 @@ def dump_error_into_dict(err: BaseException, max_str_size: int = 8000, dump_leve
       - 3 and above (100 = full): + the `trace` text of the whole stack
     """
     for trace_cap, msg_cap, depth, group_cap in _DUMP_LIMITS:
-        result = _dump_error(err, dump_level, trace_cap, msg_cap, depth, group_cap, set())
+        result = _storable(_dump_error(err, dump_level, trace_cap, msg_cap, depth, group_cap, set()))
         if _est_size(result) <= max_str_size:
             return result
-    return {"type": _snip(type(err).__name__, 100), "msg": _snip(_err_msg(err), 100)}  # hard floor
+    return _storable({"type": _snip(type(err).__name__, 100), "msg": _snip(_err_msg(err), 100)})  # hard floor
 
 
 def _dump_error(err: BaseException, level: int, trace_cap: int | None, msg_cap: int | None,
@@ -200,6 +202,18 @@ def _dump_error(err: BaseException, level: int, trace_cap: int | None, msg_cap: 
             result["cause"] = _dump_error(cause, level, trace_cap, msg_cap, depth - 1, group_cap, seen)
 
     return result
+
+
+def _storable(obj: Any) -> Any:
+    """Returns a copy of a dump which is safe to encode as JSON and to store: see `dump_error_into_dict`"""
+    if isinstance(obj, str): return sanitize_storable_text(obj)
+    if isinstance(obj, dict): return {k: _storable(v) for k, v in obj.items()}
+    if isinstance(obj, list): return [_storable(v) for v in obj]
+    if obj is None or isinstance(obj, int) or (isinstance(obj, float) and math.isfinite(obj)): return obj
+    try:
+        return sanitize_storable_text(str(obj))
+    except Exception:  # a broken __str__ must not break the dump
+        return f"<unprintable {type(obj).__name__}>"
 
 
 def _err_msg(err: BaseException) -> str:

@@ -24,6 +24,7 @@ from azos.db.pgconnector import PgConnector, PgASTXlat, bind, json_encode
 from azos.descriptor import Descriptor
 from azos.exceptions import AzosError, dump_error_into_dict
 from azos.gdid8 import GDIDGenerator
+from azos.utils import sanitize_storable_text
 import azos.sky.constraints as sz
 from azos.sky.sgamemory import (
     MutexHandle, MutexInfo, MutexSetArgs, RamSlotData, RamSlotGetArgs, RamSlotInfo, RamSlotSetArgs, SGAMemory,
@@ -325,7 +326,7 @@ RETURNING s."status"
 '''
 
 # Releases the slice as FAILED (500) permanently, regardless of retries left: used when retrying can not help,
-# e.g. a success release whose result is over the size limit (an implementation bug of the slice code)
+# e.g. a success release whose result is over the size limit or can not be stored (an implementation bug of the slice code)
 SQL_TASK_SLICE_RELEASE_FAILED_PERMANENTLY = f'''
 UPDATE tbl_taskslice s SET
   "status"      = {sz.SLICE_STATUS_FAILED},
@@ -341,7 +342,7 @@ RETURNING s."status"
 # Name of the DB check constraint limiting the slice result size (memory.pg.sql)
 SLICE_RESULT_MAXSIZE_CONSTRAINT = "chk_taskslice_result_maxsize"
 
-# Chars of the head and of the tail of an oversized slice result kept as a debugging snippet
+# Chars of the head and of the tail of a rejected slice result kept as a debugging snippet
 SLICE_RESULT_SNIPPET_CHARS = 1024
 
 # Releases the slice as succeeded (final)
@@ -391,6 +392,27 @@ WHERE
   (t."status" IN ({sz.TASK_STATUS_RUNNING}, {sz.TASK_STATUS_RETRYING}))
 RETURNING s."gdid"
 '''
+
+
+def _status_msg(message: str | None) -> str | None:
+    """
+    Caller-supplied status message as stored in `status_msg`: characters PG can not store are escaped (they must never fail
+    a release), then truncated to the column size (in this order, as escapes make the text longer)
+    """
+    return sanitize_storable_text(str(message))[:sz.TASK_STATUS_MSG_MAX_LEN] if message else None
+
+
+def _result_snippet(result: dict) -> str:
+    """Storable `<head> ... <tail>` debugging snippet of a rejected slice result; `repr` when it is not JSON serializable"""
+    try:
+        text = json_encode(result)
+    except Exception:
+        try:
+            text = repr(result)
+        except Exception:  # a broken __repr__ must not break the release
+            text = "<unprintable>"
+    n = SLICE_RESULT_SNIPPET_CHARS
+    return sanitize_storable_text(text if len(text) <= 2 * n + 5 else f"{text[:n]} ... {text[-n:]}")
 
 
 def _row_to(cls, row):
@@ -1184,7 +1206,9 @@ class PgSGAMemory(SGAMemory):
         Unlike other calls this one does not require an active daemon (only a live connector), so that slices
         finishing during shutdown are not left to the abandoned slice reaper.
 
-        A `result` over the DB size limit is an implementation bug of the slice code, nothing to retry: the slice is
+        A `result` which the DB can not store is an implementation bug of the slice code, nothing to retry: it is over the
+        size limit, not JSON serializable, or has NaN/Infinity, NUL or lone surrogate characters. The result is never altered
+        silently: clean such text up front with `azos.utils.sanitize_storable_text`. The slice is
         FAILED (500) permanently storing `{"error": {...}, "snippet": "<head> ... <tail>"}` and `AzosError` 500 is raised.
         The slice executor should log it as CRITICAL correlated by the task ctag and move on, e.g.::
 
@@ -1200,22 +1224,21 @@ class PgSGAMemory(SGAMemory):
         try:
             await self._task_slice_release(SQL_TASK_SLICE_RELEASE_SUCCESS, acquired, message, result)
         except AzosError as err:
-            check = err.__cause__
-            if not (isinstance(check, asyncpg.exceptions.CheckViolationError) and
-                    check.constraint_name == SLICE_RESULT_MAXSIZE_CONSTRAINT): raise # type: ignore
+            if err.src != 400 or result is None: raise  # not a data error, or the result is not to blame
 
+            cause = err.__cause__
+            too_large = (isinstance(cause, asyncpg.exceptions.CheckViolationError) and
+                         cause.constraint_name == SLICE_RESULT_MAXSIZE_CONSTRAINT)  # type: ignore
             slc = acquired.slice
             fail = AzosError(
-                message=f"Slice {slc.gdid} run #{slc.run_count} of task {slc.g_task} result is over the size limit: "
-                        f"slice FAILED permanently",
+                message=f"Slice {slc.gdid} run #{slc.run_count} of task {slc.g_task} result "
+                        f"{'is over the size limit' if too_large else 'can not be stored'}: slice FAILED permanently",
                 topic="sgamemory", frm="task_slice_release_success", src=500)
-            fail.__cause__ = check
-            text = json_encode(result)
-            n = SLICE_RESULT_SNIPPET_CHARS
-            snippet = text if len(text) <= 2 * n + 5 else f"{text[:n]} ... {text[-n:]}"
-            await self._task_slice_release(SQL_TASK_SLICE_RELEASE_FAILED_PERMANENTLY, acquired, "result too large",
-                                           {"error": dump_error_into_dict(fail, dump_level=100), "snippet": snippet})
-            raise fail from check
+            fail.__cause__ = cause
+            await self._task_slice_release(SQL_TASK_SLICE_RELEASE_FAILED_PERMANENTLY, acquired,
+                                           "result too large" if too_large else "invalid result",
+                                           {"error": dump_error_into_dict(fail, dump_level=100), "snippet": _result_snippet(result)})
+            raise fail from cause
 
     async def _task_slice_release(self, sql: str, acquired: TaskAcquiredSlice, message: str, result: dict | None) -> None:
         """
@@ -1231,7 +1254,7 @@ class PgSGAMemory(SGAMemory):
         stmt = bind(
             sql, g_slice=slc.gdid, g_task=slc.g_task, run_count=slc.run_count,
             now=Ambient.utc_now(), host=self.chassis.host[:sz.HOST_MAX_LEN],  # `now` = completion time, kept across retries
-            msg=message[:sz.TASK_STATUS_MSG_MAX_LEN] if message else None, result=result)
+            msg=_status_msg(message), result=result)
 
         status = None
         started = monotonic()
@@ -1285,7 +1308,7 @@ class PgSGAMemory(SGAMemory):
                 was = await conn.fetchval(*bind(
                     SQL_TASK_SLICE_RESET, g_slice=handle.g_slice, g_task=handle.g_task,
                     now=Ambient.utc_now(), host=self.chassis.host[:sz.HOST_MAX_LEN],
-                    msg=message[:sz.TASK_STATUS_MSG_MAX_LEN] if message else None))
+                    msg=_status_msg(message)))
 
         if was is None:
             return False
@@ -1303,7 +1326,7 @@ class PgSGAMemory(SGAMemory):
                 was = await conn.fetchval(*bind(
                     sql, gdid=handle.g_task,
                     now=Ambient.utc_now(), host=self.chassis.host[:sz.HOST_MAX_LEN],
-                    msg=message[:sz.TASK_STATUS_MSG_MAX_LEN] if message else None, data=data))
+                    msg=_status_msg(message), data=data))
 
         if was is None:
             return False
