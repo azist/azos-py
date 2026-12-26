@@ -122,6 +122,46 @@ class TestPgSGAMemoryTaskTid(PgSGAMemoryTestHarness):
         self.run(body)
 
 
+    @pytest.mark.parametrize("how", ["autofail", "kill"])
+    @pytest.mark.parametrize("end", ["success", "retrying", "reaped"])
+    def test_antecedent_terminal_in_flight_01(self, how, end):
+        """
+        R-NEW-5: a terminal antecedent still having a slice in flight (100) holds the dependent task, which starts once that
+        slice ends in any way, including 120 (never acquired again as its task is terminal, so it must not be waited on)
+        """
+        async def body(mem: PgSGAMemory):
+            a = await self.create_started(mem, slices=2, retry_limit=1, slice_timeout_sec=60)
+            s1, s2 = await self.acquire(mem), await self.acquire(mem)
+            assert s1 is not None and s2 is not None
+            b = await self.create_task(mem, g_antecedent=a.g_task, antecedent_success=False, component="other-cmp")
+
+            if how == "kill":
+                assert await mem.task_kill(a, "kill")
+                await mem.task_slice_release_success(s1, "ok", None)
+            else:  # s1 exhausts its retries, s2 is still in flight
+                await self.execute(mem, 'UPDATE tbl_taskslice SET "status" = 500 WHERE "gdid" = $1', s1.slice.gdid)
+
+            await self.tid(mem, 2)
+            assert await self.task_status(mem, a.g_task) == (sz.TASK_STATUS_KILLED if how == "kill" else sz.TASK_STATUS_FAILED)
+            assert await self.task_status(mem, b.g_task) == sz.TASK_STATUS_CREATED
+            assert await self.acquire(mem, cmp="other-cmp") is None
+
+            shift = 0
+            if end == "success":
+                await mem.task_slice_release_success(s2, "ok", None)
+            elif end == "retrying":
+                await mem.task_slice_release_failed(s2, "fail", RuntimeError("x"))
+            else:
+                shift = 61  # abandoned: the reaper moves it to 120
+            with self.clock_shift(shift):
+                await self.tid(mem)
+
+            row = await self.slice_row(mem, s2.slice.gdid)
+            assert row["status"] == (sz.SLICE_STATUS_SUCCEEDED if end == "success" else sz.SLICE_STATUS_RETRYING)
+            assert await self.task_status(mem, b.g_task) == sz.TASK_STATUS_RUNNING
+        self.run(body)
+
+
     def test_antecedent_self_reference_goes_stale_at_end_01(self):
         """A self-referencing task never starts; it goes stale at ed_utc (R-NEW-2)"""
         async def body(mem: PgSGAMemory):

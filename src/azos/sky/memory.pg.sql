@@ -178,7 +178,8 @@ create table tbl_task
                                            -- A slice that stays in status 100 longer than this since start_utc is considered abandoned by a dead worker
                                            -- and is failed/retried by the system. Slices have no heartbeat so this must be the max legitimate slice runtime
 
-    "g_antecedent"   bigint,               -- Optional task which acts as a guard that prevents execution of this one until it is completed (any terminal status).
+    "g_antecedent"   bigint,               -- Optional task which acts as a guard that prevents execution of this one until it is completed (any terminal status)
+                                           -- and none of its slices are still being executed (status 100).
                                            -- This task will start execution when SD/ED allows AND the antecedent task is completed in an acceptable way (see below).
                                            -- If antecedent task is deleted then this task will not execute and becomes stale (600)
     "antecedent_success" boolean not null, -- True then only antecedent success (200) allows this task to run,

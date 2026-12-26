@@ -225,7 +225,8 @@ class TaskCreateArgs:
 
     g_antecedent: int | None
     """
-    Optional task which acts as a guard that prevents execution of this one until it is completed (any terminal status).
+    Optional task which acts as a guard that prevents execution of this one until it is completed (any terminal status)
+    and none of its slices are still being executed (a failed/killed task may have slices in flight for a while).
     This task will start execution when SD/ED allows AND the antecedent task is completed in an acceptable way (see antecedent_success).
     If antecedent task is deleted then this task will not execute and becomes stale (600)
     """

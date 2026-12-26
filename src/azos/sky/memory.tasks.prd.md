@@ -162,13 +162,18 @@ Evaluate in order; first match wins:
 | **R-NEW-2** | `now >= ed_utc` | **600** | `expired before start` |
 | **R-NEW-3** | `g_antecedent IS NOT NULL` **and** antecedent row **does not exist** | **600** | `antecedent missing` |
 | **R-NEW-4** | antecedent exists, is **terminal**, and outcome not acceptable (§4.3) | **600** | `antecedent outcome` |
-| **R-NEW-5** | antecedent exists and is **non-terminal** | *stay 0* | — |
+| **R-NEW-5** | antecedent exists and is **non-terminal**, or is terminal but still has slices **in flight** (status `100`) | *stay 0* | — |
 | **R-NEW-6** | `now < sd_utc` | *stay 0* | — |
 | **R-NEW-7** | otherwise (`sd_utc <= now < ed_utc`, antecedent absent or acceptable, `N > 0`) | **100** | `started` |
 
 Notes:
 - `0 → 100` is the **gate** that makes slices acquirable (§7.1). The first slice may therefore wait up to one TID cycle after `sd_utc`.
 - The antecedent is consulted **only** while the task is `0`. Once `100`, later changes to / deletion of the antecedent are ignored.
+- **In-flight slices of a terminal antecedent (R-NEW-5).** Autofail (500), kill (550) and bad request (400) make the antecedent terminal while
+  workers may still execute its other slices (§7.2). The dependent task waits until none is in `100`, so the two never run side by side.
+  Only `100` counts: slices left in `0`/`120` by a terminal task are never acquired again (§7.1), waiting on them would last until `ed_utc`.
+  The wait is bounded by the antecedent's `slice_timeout_sec` (the reaper also processes slices of terminal tasks) and by the task's own `ed_utc`
+  (R-NEW-2). An unacceptable outcome (R-NEW-4) is stamped at once, without waiting.
 - A task cannot jump `0 → 200/500` directly; it passes through `100` first (slices must have *really* run).
 - Self-reference or cycles in `g_antecedent` never become eligible; they resolve by R-NEW-2 at `ed_utc`. No cycle detection required.
 
@@ -210,6 +215,8 @@ Let `A` = antecedent status:
 | `550, 600` | reject → 600 | **accept** |
 | row missing | reject → 600 | reject → 600 |
 
+**accept** additionally requires that the antecedent has no slices in flight (status `100`), otherwise wait (R-NEW-5).
+
 (`antecedent_success = false` means *"run after the antecedent completes, whatever the outcome"*; hence 200 is accepted too.
 Any terminal non-200 status — the whole `4xx/5xx/6xx` family — counts as a failure that is acceptable when `antecedent_success = false`.)
 
@@ -225,6 +232,8 @@ Any terminal non-200 status — the whole `4xx/5xx/6xx` family — counts as a f
 | 6 | 0 | – | 3 | 0 | 0 | 0 | 0 | 3 | 0 | in window | antecedent deleted | 600 |
 | 7 | 0 | – | 3 | 0 | 0 | 0 | 0 | 3 | 0 | in window | ant. 500, `success=true` | 600 |
 | 8 | 0 | – | 3 | 0 | 0 | 0 | 0 | 3 | 0 | in window | ant. 500, `success=false` | 100 |
+| 8a | 0 | – | 3 | 0 | 0 | 0 | 0 | 3 | 0 | in window | ant. 500 with a slice in `100`, `success=false` | stay 0 |
+| 8b | 0 | – | 3 | 0 | 0 | 0 | 0 | 3 | 0 | in window | ant. 500 with a slice in `120`, none in `100`, `success=false` | 100 |
 | 9 | 100 | 0 | 3 | 1 | 0 | 0 | 1 | 1 | 1 | in window | – | stay 100 |
 | 10 | 100 | 0 | 3 | 3 | 0 | 0 | 0 | 0 | 1 | in window | – | 200 |
 | 11 | 100 | 0 | 3 | 2 | 0 | 1 | 0 | 0 | 2 | in window | – | 120 |
@@ -349,6 +358,7 @@ Every transition the TID *acts on* is based on a fact that can never be undone b
 | 500 | `F > 0` | slice 500 is absorbing |
 | 120 | `R > 0` / `F > 0` / `RC > 1` | `RC` only grows; 120/500 are sticky facts at the task level |
 | 100 → … | task status | guarded by `AND status = :observed` |
+| 0 → 100 after a terminal antecedent | antecedent terminal and none of its slices in `100` | acquire is gated by task status (§7.1). An acquire committing within milliseconds of the terminal stamp may be missed: accepted |
 | 600 expiry | `X = 0` past `ed+grace` | acquire is gated by `now < ed` (§7.1); `grace` covers in-flight acquire commit |
 
 Decisions on *transient* facts (`C`, `X`, `R` counts alone) only produce **no-ops or waits**, never terminal stamps (except R-RUN-4, protected by grace).
@@ -469,7 +479,8 @@ The cycle period is the SGA daemon cycle (`jitter_s`), shared by all daemon step
    after (also on error), a live foreign mutex skips the run, a crashed holder's mutex expires after `tid_lease_sec`.
 5. **Full sweep / starvation**: > `batch_size` permanently-waiting tasks do not delay later tasks: one run sweeps all pages (§6.1, §6.2).
 6. **Reaper**: killed worker ⇒ slice reaped → retried → task reaches expected terminal status; stale release rejected (§7.3).
-7. **Antecedent**: matrix of §4.3 incl. deleted antecedent, cycle, self-reference.
+7. **Antecedent**: matrix of §4.3 incl. deleted antecedent, cycle, self-reference; terminal antecedent with slices in flight (autofail, kill): waits, then starts,
+   also when the last in-flight slice ends in `120` or is reaped.
 8. **Task-level calls** (§7.5): `task_set_bad_request` / `task_kill` on each non-terminal status → 400/550; on terminal or unknown task → `False`, no change;
    race with the TID stamp (exactly one wins); `status_msg` truncation to 64 chars; error details land in `status_data` (and are subject to the 256 KB check); slices untouched.
 9. **Slice timeout** (§5.3): per-task `slice_timeout_sec` honored by the reaper (two tasks with different values); check constraint rejects `0` and `86400+1`.
@@ -503,5 +514,6 @@ The cycle period is the SGA daemon cycle (`jitter_s`), shared by all daemon step
 | D16 | `Ambient.utc_now()` is the sole clock; the DB server clock is never used. No skew tolerance on the reaper. | `sd_utc`/`ed_utc` come from the creating host anyway; `Ambient` is controllable (own NTP) and mockable in tests; NTP skew (≤ 0.5 s) is negligible against `slice_timeout_sec` (120+ min expected) and `grace`. |
 | D17 | TID sweeps run under the advisory SGA mutex `[sga, tid]` (set → sweep → release in `finally`); task rows are read without locks. | Cuts cluster load to one sweeping process at a time and removes WAL for unchanged tasks; correctness rests on the observed-status guard, so a lost mutex (UNLOGGED table, failover) only costs a duplicate sweep. Alt: row locks with `SKIP LOCKED` in every process (old design) - N× reads and lock WAL on every live task each cycle. |
 | D18 | MANUAL tasks with a failed slice stay stuck (no auto-expiry); the admin reruns a slice via `task_slice_reset` (500 → 120, `run_count` kept = one more try, allowed past `ed_utc`) or kills the task. | User decision: stuck manual tasks are surfaced on the admin UI. Keeping `run_count` preserves the release guard (§7.3); a fresh retry budget would need DDL. |
+| D19 | A dependent task also waits for slices in flight (`100`, not `120`) of its terminal antecedent (R-NEW-5). | "Completed" must mean that no antecedent work is running, else e.g. a cleanup task would run alongside it. |
 
 

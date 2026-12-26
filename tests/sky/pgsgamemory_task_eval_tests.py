@@ -41,10 +41,11 @@ ALLOWED = {
 
 
 def ev(*, status=sz.TASK_STATUS_CREATED, mode=AUTOFAIL, now=NOW, sd=NOW - HOUR, ed=NOW + HOUR,
-       ant=None, has_ant=None, ant_success=True, n=3, s=0, f=0, r=0, x=0, rc=0) -> TaskStamp | None:
+       ant=None, has_ant=None, ant_inflight=False, ant_success=True, n=3, s=0, f=0, r=0, x=0, rc=0) -> TaskStamp | None:
     """Calls `evaluate_task` with defaults: created task in its window, 3 fresh slices, no antecedent"""
     return evaluate_task(status=status, mode=mode, now=now, sd_utc=sd, ed_utc=ed,
                          has_antecedent=(ant is not None) if has_ant is None else has_ant, ant_status=ant,
+                         ant_inflight=ant_inflight,
                          antecedent_success=ant_success, n=n, s=s, f=f, r=r, x=x, rc=rc, grace=GRACE)
 
 
@@ -70,6 +71,7 @@ TRUTH_TABLE = [
     (6,  dict(status=0, n=3, has_ant=True, ant=None, **IN_WINDOW), 600),
     (7,  dict(status=0, n=3, ant=500, ant_success=True, **IN_WINDOW), 600),
     (8,  dict(status=0, n=3, ant=500, ant_success=False, **IN_WINDOW), 100),
+    ("8a", dict(status=0, n=3, ant=500, ant_inflight=True, ant_success=False, **IN_WINDOW), None),
     (9,  dict(status=100, mode=AUTOFAIL, n=3, s=1, x=1, rc=1, **IN_WINDOW), None),
     (10, dict(status=100, mode=AUTOFAIL, n=3, s=3, rc=1, **IN_WINDOW), 200),
     (11, dict(status=100, mode=AUTOFAIL, n=3, s=2, r=1, rc=2, **IN_WINDOW), 120),
@@ -203,6 +205,14 @@ def test_antecedent_failure_01(ant):
     """Terminal non-200 antecedent: rejected (600) when success is required, accepted otherwise"""
     assert st(ev(status=0, ant=ant, ant_success=True)) == 600
     assert st(ev(status=0, ant=ant, ant_success=False)) == 100
+
+
+@pytest.mark.parametrize("ant", [400, 500, 550, 600])
+def test_antecedent_terminal_in_flight_01(ant):
+    """Terminal antecedent with slices still in flight: wait when acceptable, reject at once when not, expire at ed"""
+    assert ev(status=0, ant=ant, ant_inflight=True, ant_success=False) is None
+    assert st(ev(status=0, ant=ant, ant_inflight=True, ant_success=True)) == 600
+    assert st(ev(status=0, ant=ant, ant_inflight=True, ant_success=False, **AFTER_ED)) == 600
 
 
 @pytest.mark.parametrize("ant_success", [True, False])

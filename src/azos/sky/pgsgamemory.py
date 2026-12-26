@@ -486,6 +486,8 @@ WHERE
 
 # Phase 2: a page of non-terminal tasks (keyset by gdid, served by `idx_task_active`) with slice aggregates
 # and antecedent status (NULL when there is no antecedent or it does not exist - told apart by g_antecedent).
+# `ant_inflight` = the antecedent still has slices held by workers (100), which may be so even when it is already terminal
+# (autofail/kill/bad request do not stop them). Only 100 counts: 0/120 slices of a terminal task are never acquired again.
 # Lock-free read (no FOR UPDATE): tasks that do not change write nothing (no WAL); concurrent stamps are made safe
 # by the `status = $observed` guard of `SQL_TID_STAMP_TASK` (memory.tasks.prd.md §6.3).
 # No DB clock: `now` is evaluated in Python from `Ambient.utc_now()`.
@@ -493,6 +495,9 @@ SQL_TID_TASK_PAGE = f'''
 SELECT
   t."gdid", t."ctag", t."status", t."mode", t."sd_utc", t."ed_utc",
   t."g_antecedent", t."antecedent_success", an."status" AS "ant_status",
+  EXISTS (
+    SELECT 1 FROM tbl_taskslice ans WHERE (ans."g_task" = t."g_antecedent") AND (ans."status" = {sz.SLICE_STATUS_RUNNING})
+  ) AS "ant_inflight",
   ag."n", ag."s", ag."f", ag."r", ag."x", ag."c", ag."rc"
 FROM
   tbl_task t
@@ -535,7 +540,7 @@ class TaskStamp:
 
 
 def evaluate_task(*, status: int, mode: int, now: datetime, sd_utc: datetime, ed_utc: datetime,
-                  has_antecedent: bool, ant_status: int | None, antecedent_success: bool,
+                  has_antecedent: bool, ant_status: int | None, ant_inflight: bool, antecedent_success: bool,
                   n: int, s: int, f: int, r: int, x: int, rc: int, grace: timedelta) -> TaskStamp | None:
     """
     Pure, total function of (task, slice aggregates, antecedent, now) -> new task status or None for "no change".
@@ -550,6 +555,7 @@ def evaluate_task(*, status: int, mode: int, now: datetime, sd_utc: datetime, ed
             if ant_status in (sz.TASK_STATUS_CREATED, sz.TASK_STATUS_RUNNING, sz.TASK_STATUS_RETRYING): return None  # R-NEW-5 wait
             if antecedent_success and ant_status != sz.TASK_STATUS_SUCCEEDED:
                 return TaskStamp(sz.TASK_STATUS_STALE, "antecedent outcome", "R-NEW-4")
+            if ant_inflight: return None  # R-NEW-5 wait: antecedent is terminal but workers still execute its slices
         if now < sd_utc: return None  # R-NEW-6
         return TaskStamp(sz.TASK_STATUS_RUNNING, "started", "R-NEW-7")
 
@@ -956,6 +962,7 @@ class PgSGAMemory(SGAMemory):
                         status=row["status"], mode=row["mode"], now=now,
                         sd_utc=row["sd_utc"], ed_utc=row["ed_utc"],
                         has_antecedent=row["g_antecedent"] is not None, ant_status=row["ant_status"],
+                        ant_inflight=row["ant_inflight"],
                         antecedent_success=row["antecedent_success"],
                         n=row["n"], s=row["s"], f=row["f"], r=row["r"], x=row["x"], rc=row["rc"],
                         grace=self._tid_grace)
