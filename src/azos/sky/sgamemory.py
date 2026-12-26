@@ -557,7 +557,7 @@ class SGAMemory(AsyncDaemon):
         # Consecutive failures of one system step tolerated (logged as WARNING) before the error is leaked
         self._max_step_failures = min(100, max(1, config.as_int('max_step_failures') or 5))
         self._step_failures: dict[str, int] = {}
-        self._failed_step: str | None = None  # name of the step whose leaked error is held in `daemon_failure`
+        self._failed_steps: set[str] = set()  # steps which leaked an error into `daemon_failure` and have not recovered yet
 
     @property
     @override
@@ -566,51 +566,61 @@ class SGAMemory(AsyncDaemon):
 
     # Each system step runs guarded by `_run_step`: temporary errors are logged and retried on the next cycle,
     # permanent errors (see `_is_permanent_error`) or `max_step_failures` consecutive failures are leaked to the base
-    # daemon loop which logs them as CRITICAL and records `daemon_failure` (the loop keeps running)
+    # daemon loop which logs them as CRITICAL and records `daemon_failure` (the loop keeps running).
+    # Steps are isolated: a leaked error is held until all other steps have run, e.g. a broken slot cleanup must not stop
+    # task processing. One error is re-raised as-is, several as an `ExceptionGroup`
     @override
     async def do_work(self, stop_event: Event) -> None:
         if stop_event.is_set(): return
 
-        if self._drop_expired_mutexes:
-            await self._run_step("drop_expired_mutexes", self.drop_expired_mutexes)
-
-        if self._drop_expired_slots:
-          if await self._random_delay(stop_event, 1.0, 3.5): return
-          await self._run_step("drop_expired_slots", self.drop_expired_slots)
-
+        steps: list[tuple[str, Callable[[], Awaitable[None]]]] = []
+        if self._drop_expired_mutexes: steps.append(("drop_expired_mutexes", self.drop_expired_mutexes))
+        if self._drop_expired_slots: steps.append(("drop_expired_slots", self.drop_expired_slots))
         # this is a TaskInvariantDaemon-like work, but we do it here for simplicity and to avoid another daemon
-        if self._ensure_task_invariants:
-          if await self._random_delay(stop_event, 1.0, 3.5): return
-          await self._run_step("ensure_task_invariants", self.ensure_task_invariants)
+        if self._ensure_task_invariants: steps.append(("ensure_task_invariants", self.ensure_task_invariants))
+
+        errors: list[Exception] = []
+        for i, (name, step) in enumerate(steps):
+            if i > 0 and await self._random_delay(stop_event, 1.0, 3.5): break  # stopping
+            try:
+                await self._run_step(name, step)
+            except Exception as err:
+                errors.append(err)
+
+        if len(errors) == 1: raise errors[0]
+        if errors: raise ExceptionGroup("Multiple SGA memory system steps failed", errors)
 
     async def _run_step(self, name: str, step: Callable[[], Awaitable[None]]) -> None:
         """
         Runs one system step tolerating temporary failures: an error is logged as WARNING and swallowed unless
         it is permanent or the step has failed `max_step_failures` times in a row, then it is re-raised
         (and the counter restarts so a sustained outage escalates once per `max_step_failures` cycles).
-        A successful run resets the counter and, if this very step is the one whose error is held in `daemon_failure`,
-        clears it (a success of another step does not clear a failure it did not cause).
+        A successful run resets the counter. `daemon_failure` is cleared once every step which leaked an error has
+        succeeded again (a success of another step does not clear a failure it did not cause).
         """
         try:
             await step()
         except Exception as err:
             if self._is_permanent_error(err):
-                self._failed_step = name
+                self._failed_steps.add(name)
                 raise
             cnt = self._step_failures.get(name, 0) + 1
             if cnt >= self._max_step_failures:
                 self._step_failures[name] = 0
-                self._failed_step = name
+                self._failed_steps.add(name)
                 raise
             self._step_failures[name] = cnt
             self._log.warning(f"{name} failed ({cnt}/{self._max_step_failures}): {err.__class__.__name__}: {err}")
             return
 
         was = self._step_failures.pop(name, 0)
-        if self._failed_step == name:
-            self._failed_step = None
-            self.clear_daemon_failure()
-            self._log.info(f"{name} recovered, daemon failure cleared")
+        if name in self._failed_steps:
+            self._failed_steps.remove(name)
+            if self._failed_steps:
+                self._log.info(f"{name} recovered, still failing: {', '.join(sorted(self._failed_steps))}")
+            else:
+                self.clear_daemon_failure()
+                self._log.info(f"{name} recovered, daemon failure cleared")
         elif was:
             self._log.info(f"{name} recovered after {was} consecutive failure(s)")
 

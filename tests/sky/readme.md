@@ -79,6 +79,7 @@ past start dates, back-offs and slice timeouts, and tests run the TID cycle dire
 |---|---|---|
 | `pgsgamemory_task_eval_tests.py` | no | TID rule evaluator `evaluate_task`: PRD §4.4 truth table, time boundaries, antecedent matrix, properties |
 | `pgsgamemory_task_unit_tests.py` | no | transient error classification, acquire record split, config clamping, spread rotation, release retry loop, mutex/slot DB error wrapping |
+| `sgamemory_steps_tests.py` | no | daemon cycle `do_work`/`_run_step`: step isolation, error escalation and recovery, stopping |
 | `pgsgamemory_task_crud_tests.py` | yes | create, info, list, slice list/info, kill, bad request |
 | `pgsgamemory_task_acquire_tests.py` | yes | acquire gates, seq order, priority, spread, back-off, concurrent workers |
 | `pgsgamemory_task_release_tests.py` | yes | release success/failed, 120 vs 500, stale release guard, oversized result |
