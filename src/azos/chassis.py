@@ -799,11 +799,21 @@ class AppChassis(DisposableObject):
 
         Notice: Unlike async counterpart this method does NOT call async context managers because it is not possible to call
         async methods from sync context. If a component implements only async context manager, it will be skipped by this method.
+
+        An error aborts the start: the already entered components are exited in reverse order, then the error is re-raised.
+        The component which raised is not exited (same as in the Python `with` statement), it must clean up after itself.
         """
         all = self._components.copy() # copy to avoid concurrent modifications
+        entered: List[AppComponent] = []
         for component in all:
-            if hasattr(component, "__enter__"):
-                component.__enter__() # type: ignore
+            try:
+                if hasattr(component, "__enter__"):
+                    component.__enter__() # type: ignore
+            except BaseException as ex: # including KeyboardInterrupt
+                self._log_component_error("ENTER", component, ex)
+                self._log_enter_failure(component, ex, self._exit_components(entered, type(ex), ex, ex.__traceback__))
+                raise
+            entered.append(component)
 
         return self
 
@@ -816,12 +826,25 @@ class AppChassis(DisposableObject):
 
         Notice: Unlike async counterpart this method does NOT call async context managers because it is not possible to call
         async methods from sync context. If a component implements only async context manager, it will be skipped by this method.
+
+        An error does not abort the stop: all components get exited, see `_complete_exit` for what is raised afterwards.
         """
-        all = self._components.copy() # copy to avoid concurrent modification during possible dispose
-        all.reverse()
-        for component in all:
-            if hasattr(component, "__exit__"):
-                component.__exit__(exc_type, exc_value, traceback) # type: ignore
+        errors = self._exit_components(self._components, exc_type, exc_value, traceback)
+        self._complete_exit(errors, exc_value)
+
+
+    def _exit_components(self, components: List[AppComponent], exc_type, exc_value, traceback) -> List[Tuple[AppComponent, BaseException]]:
+        """Exits ALL components in reverse order, returns errors instead of raising them"""
+        errors: List[Tuple[AppComponent, BaseException]] = []
+        for component in reversed(components.copy()): # copy to avoid concurrent modification during possible dispose
+            try:
+                if hasattr(component, "__exit__"):
+                    component.__exit__(exc_type, exc_value, traceback) # type: ignore
+            except BaseException as ex:
+                if ex is exc_value: continue # the component just re-raised what it was given, this is not its own error
+                self._log_component_error("EXIT", component, ex)
+                errors.append((component, ex))
+        return errors
 
 
     async def __aenter__(self):
@@ -832,13 +855,23 @@ class AppChassis(DisposableObject):
 
         ASYNC context managers are preferred, but if a component only implements a synchronous `__enter__` method,
         it will be called as well in a blocking way.
+
+        An error aborts the start: the already entered components are exited in reverse order, then the error is re-raised.
+        The component which raised is not exited (same as in the Python `with` statement), it must clean up after itself.
         """
         all = self._components.copy()  # copy to avoid concurrent modifications
+        entered: List[AppComponent] = []
         for component in all:
-            if hasattr(component, "__aenter__"): # 1
-                await component.__aenter__()  # type: ignore
-            elif hasattr(component, "__enter__"): # 2
-                component.__enter__()  # type: ignore
+            try:
+                if hasattr(component, "__aenter__"): # 1
+                    await component.__aenter__()  # type: ignore
+                elif hasattr(component, "__enter__"): # 2
+                    component.__enter__()  # type: ignore
+            except BaseException as ex: # including asyncio.CancelledError
+                self._log_component_error("ENTER", component, ex)
+                self._log_enter_failure(component, ex, await self._exit_components_async(entered, type(ex), ex, ex.__traceback__))
+                raise
+            entered.append(component)
         return self
 
 
@@ -850,14 +883,69 @@ class AppChassis(DisposableObject):
 
         ASYNC context managers are preferred, but if a component only implements a synchronous `__exit__` method,
         it will be called as well in a blocking way.
+
+        An error does not abort the stop: all components get exited, see `_complete_exit` for what is raised afterwards.
         """
-        all = self._components.copy()  # copy to avoid concurrent modification during possible dispose
-        all.reverse()
-        for component in all:
-            if hasattr(component, "__aexit__"): # 1
-                await component.__aexit__(exc_type, exc_value, traceback)  # type: ignore
-            elif hasattr(component, "__exit__"): # 2
-                component.__exit__(exc_type, exc_value, traceback)  # type: ignore
+        errors = await self._exit_components_async(self._components, exc_type, exc_value, traceback)
+        self._complete_exit(errors, exc_value)
+
+
+    async def _exit_components_async(self, components: List[AppComponent], exc_type, exc_value, traceback) -> List[Tuple[AppComponent, BaseException]]:
+        """Async counterpart of `_exit_components`"""
+        errors: List[Tuple[AppComponent, BaseException]] = []
+        for component in reversed(components.copy()): # copy to avoid concurrent modification during possible dispose
+            try:
+                if hasattr(component, "__aexit__"): # 1
+                    await component.__aexit__(exc_type, exc_value, traceback)  # type: ignore
+                elif hasattr(component, "__exit__"): # 2
+                    component.__exit__(exc_type, exc_value, traceback)  # type: ignore
+            except BaseException as ex:
+                if ex is exc_value: continue # the component just re-raised what it was given, this is not its own error
+                self._log_component_error("EXIT", component, ex)
+                errors.append((component, ex))
+        return errors
+
+
+    def _complete_exit(self, errors: List[Tuple[AppComponent, BaseException]], exc_value: BaseException | None) -> None:
+        """
+        Logs and raises the errors collected by the chassis exit, does nothing if there are none:
+          - a cancellation/interrupt (`asyncio.CancelledError`, `KeyboardInterrupt` etc.) is raised as-is, so it keeps working;
+          - if the `with` block itself has failed, then nothing is raised so its original error is not replaced, it only gets a note;
+          - otherwise an `ExceptionGroup` is raised, even for a single error.
+        """
+        if not errors: return
+
+        summary = f"Chassis EXIT failed with {len(errors)} error(s): {self._describe_errors(errors)}"
+        logging.getLogger("AppChassis").critical(summary)
+
+        for _, error in errors:
+            if not isinstance(error, Exception): raise error
+
+        if exc_value is not None:
+            exc_value.add_note(summary)
+            return
+
+        raise ExceptionGroup(summary, [error for _, error in errors]) # type: ignore
+
+
+    def _log_enter_failure(self, component: AppComponent, error: BaseException, exit_errors: List[Tuple[AppComponent, BaseException]]) -> None:
+        """Logs the final outcome of a failed chassis start, after the already entered components were exited"""
+        summary = f"Chassis ENTER failed, the start is aborted: {self._describe_errors([(component, error)])}"
+        if exit_errors:
+            summary += f"; then {len(exit_errors)} error(s) exiting the already entered components: {self._describe_errors(exit_errors)}"
+        logging.getLogger("AppChassis").critical(summary)
+
+
+    @staticmethod
+    def _log_component_error(phase: str, component: AppComponent, error: BaseException) -> None:
+        """Logs an error of one component with its stack trace, at once: the steps which follow may take long"""
+        logging.getLogger("AppChassis").error(
+            f"Chassis {phase} error in {component.__class__.__name__}({component.sid}): {error.__class__.__name__}", exc_info=error)
+
+
+    @staticmethod
+    def _describe_errors(errors: List[Tuple[AppComponent, BaseException]]) -> str:
+        return "; ".join(f"{i}. {c.__class__.__name__}({c.sid}): {e.__class__.__name__}: {e}" for i, (c, e) in enumerate(errors, 1))
 
 
 
