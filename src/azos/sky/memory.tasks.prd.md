@@ -274,7 +274,7 @@ Characters PG can not store (NUL, lone surrogates) are escaped in the error dump
 **Oversized success result = permanent failure:** a `task_slice_release_success` whose `result` violates the 256 KB check
 (`chk_taskslice_result_maxsize`: `pg_column_size` of the **uncompressed** `jsonb`, as the check runs before the value is compressed for storage) is an implementation bug of the slice code, so retrying can not help:
 the slice is set to `500` regardless of retries left (same release guard), `status_msg = 'result too large'`,
-`result = {"error": {...}, "snippet": "<first 1 KB> ... <last 1 KB>"}`, and the call raises `AzosError` 500. The slice executor
+`result = {"error": {...}, "snippet": "<first 1 KB> ... <last 1 KB>"}`, and the call raises `AzosError` 500. The slice executor (`TaskDaemon`, §7.7)
 logs it as CRITICAL with the task `ctag` as log `rel` and moves on. The task then fails by R-RUN-3 (autofail) or waits (manual).
 A `result` which can not be stored for another reason (not JSON serializable, `NaN`/`Infinity`, NUL or lone surrogate characters) is
 handled the same way with `status_msg = 'invalid result'`. Results are never sanitized silently: slice code cleans raw text itself.
@@ -446,6 +446,22 @@ SGA API method taking a `TaskSliceHandle`; never issued by the TID. Lets an admi
 - **TID safety**: in MANUAL mode `F > 0` only blocks R-RUN-4; a sweep that read the slice before the reset just skips that stamp. No stamp can be
   invalidated, because AUTOFAIL (where `F > 0` stamps `500`) is refused.
 
+### 7.7 Slice executor: `TaskDaemon` ([tasks.py](./tasks.py))
+Base class of the workers. A derived class sets the constant `COMPONENT_NAME` (= `tbl_task.cmp`, checked in `__init__`) and implements
+`execute_slice(ctx) -> dict | None`. It acquires for `[chassis.app, COMPONENT_NAME]`.
+
+- Each `do_work` is a sprint: it executes available slices, up to `parallelism` at a time (config, default `1`, overridable property) on the one event
+  loop, until there are no more or `sprint_slices` (config, default `25`, overridable property) were started, waits for them and returns. The base daemon
+  loop calls it again after a rest of `interval_s` (random 2.5..7.5 s), so an endless queue does not keep the process busy without breaks. A finished slice is replaced at once. While slices run and there is room for more,
+  new work is looked for every `interval_s`, so a long slice does not hold up others.
+- Return ⇒ `200`. Exception ⇒ failed release (`120`/`500`). `TaskBadRequestError` ⇒ `task_set_bad_request` **first**, then failed release, so the slice is
+  neither acquired again nor left in `100`.
+- `slice_timeout_sec` is enforced locally (at an `await`), so that a slow worker does not run next to its own retry. Blocking code can not be interrupted.
+- Stop: nothing new is acquired, running slices are signaled (`ctx.stop_event`) and awaited; they end by raising, which costs one try.
+- Must be created after `SGAMemory` (stops before it); starting without a running memory is an error.
+- Outcomes are logged with `rel = ctag`: success INFO, retry WARN, permanent failure / bad request ERROR, failed release CRITICAL, dropped release WARN.
+  5 failed acquires in a row ⇒ CRITICAL and `daemon_failure` until recovered.
+
 ---
 
 ## 8. Configuration
@@ -479,7 +495,7 @@ The cycle period is the SGA daemon cycle (`jitter_s`), shared by all daemon step
 - Log every stamp (structured, see APM logging) at INFO with `ctag` as correlation, old→new status, rule id (`R-RUN-3`…), `N/S/F/R/X/C`.
 - One INFO line per TID sweep: tasks examined / stamped per target status / slices reaped / sweep duration. (No skipped-locked
   counter: the sweep takes no task row locks, §6.)
-- Acquire and a normal release are NOT logged by SGA memory: the slice executor (task execution daemon) logs slice outcomes
+- Acquire and a normal release are NOT logged by SGA memory: the slice executor (`TaskDaemon`, §7.7) logs slice outcomes
   with `ctag` as rel. SGA memory logs only what the caller can not see: release retries (WARN) and a dropped stale release (WARN).
 
 ---

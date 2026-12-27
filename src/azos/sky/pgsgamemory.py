@@ -1245,7 +1245,7 @@ class PgSGAMemory(SGAMemory):
         size limit, not JSON serializable, or has NaN/Infinity, NUL or lone surrogate characters. The result is never altered
         silently: clean such text up front with `azos.utils.sanitize_storable_text`. The slice is
         FAILED (500) permanently storing `{"error": {...}, "snippet": "<head> ... <tail>"}` and `AzosError` 500 is raised.
-        The slice executor should log it as CRITICAL correlated by the task ctag and move on, e.g.::
+        The slice executor should log it as CRITICAL correlated by the task ctag and move on (see `TaskDaemon`), e.g.::
 
             log = LogStrand("slice-executor", rel=str(acquired.task.ctag))
             except AzosError as err:
