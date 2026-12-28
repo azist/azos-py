@@ -647,6 +647,12 @@ class AppChassis(DisposableObject):
 
 
     @property
+    def env(self) -> str:
+        """Alias for `environment`, a shortcut for config variables: `$(chassis::env)`"""
+        return self.environment
+
+
+    @property
     def instance_id(self) -> str:
         """Return a string identifier of the running instance"""
         return self._instance_id
@@ -687,7 +693,7 @@ class AppChassis(DisposableObject):
 
         if not result:
             result = expand_var_expressions(
-                self._config.get(self._app, "description"),
+                self._config.get(self._app, "description", fallback=None), # the section or attribute may be absent
                 chassis=self)
 
         if not result:
@@ -709,7 +715,7 @@ class AppChassis(DisposableObject):
         """
 
         result = expand_var_expressions(
-            self._config.get(self._app, "version"),
+            self._config.get(self._app, "version", fallback=None), # the section or attribute may be absent
             chassis=self)
 
         if not result:
@@ -963,7 +969,8 @@ class IAppComponent(Protocol):
 
     Note:
      It is app components that own other components (directors). Directors (owners) should know how to deterministically
-     dispose their owned components, but the chassis does not dispose them, it is the responsibility of the owners.
+     dispose their owned components, but the chassis disposes all left components on its own disposal, typically
+     the directors should dispose their owned components.
     """
 
     @property
@@ -1000,7 +1007,8 @@ class AppComponent(DisposableObject):
 
     Note:
      It is app components that own other components (directors). Directors (owners) should know how to deterministically
-     dispose their owned components, but the chassis does not dispose them, it is the responsibility of the owners.
+     dispose their owned components, but the chassis disposes all left components on its own disposal, typically
+     the directors should dispose their owned components.
     """
 
     _s_sid_counter = 0

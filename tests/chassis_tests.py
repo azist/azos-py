@@ -4,7 +4,10 @@ Tests for AppChassis lifecycle and static properties
 Copyright (C) 2026 Azist, MIT License
 """
 
+from configparser import ConfigParser
 from typing import override
+
+import pytest
 
 from azos.oop import free
 from azos.chassis import AppChassis, AppComponent
@@ -95,3 +98,32 @@ def test_31():
 
     assert AppChassis.get_current_instance() is not app
     assert AppChassis.get_default_instance().is_default
+
+
+@pytest.mark.parametrize("config, version, description", [
+    ({}, "unknown", "Application `tapp` ver. `unknown`"),                                 # no section
+    ({"tapp": {"host": "h1"}}, "unknown", "Application `tapp` ver. `unknown`"),           # section without the attributes
+    ({"tapp": {"version": "", "description": ""}}, "unknown", "Application `tapp` ver. `unknown`"),
+    ({"tapp": {"version": "$(chassis::environment)-1.2"}}, "test-1.2", "Application `tapp` ver. `test-1.2`"),
+    ({"tapp": {"version": "$(chassis::env)-1.2"}}, "test-1.2", "Application `tapp` ver. `test-1.2`"),     # alias
+    ({"tapp": {"version": "1.2", "description": "About $(chassis::app)"}}, "1.2", "About tapp"),
+])
+def test_version_and_description(config, version, description):
+    """Configured values get expanded, defaults are used when the config section or its attributes are absent"""
+    parser = ConfigParser()
+    parser.read_dict(config)
+    app = AppChassis("tapp", __file__, "test", config=parser)
+    try:
+        assert app.version == version
+        assert app.description == description
+    finally:
+        app.dispose()
+
+
+def test_env_alias():
+    """`env` is the same as `environment`"""
+    app = AppChassis("tapp", __file__, "TEST", config=ConfigParser())
+    try:
+        assert app.env == app.environment == "test"
+    finally:
+        app.dispose()
