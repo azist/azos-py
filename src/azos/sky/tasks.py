@@ -35,6 +35,7 @@ from azos.chassis import AppChassis, AppComponent
 from azos.daemons import AsyncDaemon, IAsyncDaemonControl
 from azos.descriptor import Descriptor
 from azos.exceptions import AzosError, dump_error_into_dict
+from azos.sec.user import Session
 import azos.sky.constraints as sz
 from azos.sky.sgamemory import SGAMemory, TaskAcquiredSlice, TaskDetailedInfo, TaskSliceDetailedInfo
 
@@ -73,6 +74,9 @@ class SliceContext:
 
     log: LogStrand
     """Logger of this execution: every message is correlated by the task `ctag` and has the task and slice ids"""
+
+    session: Session
+    """Security session of this execution, the same object as `Ambient.get_session()` which permission checks rely on"""
 
 
 class TaskDaemon(AsyncDaemon):
@@ -229,7 +233,7 @@ class TaskDaemon(AsyncDaemon):
 
         log.info(f"{what} started")
         started = monotonic()
-        result, error = await self._execute(SliceContext(task=task, slice=slc, stop_event=stop_event, log=log))
+        result, error = await self._execute(acquired, stop_event, log)
         took = f"in {monotonic() - started:.1f} s"
 
         if isinstance(error, TaskBadRequestError):
@@ -261,13 +265,29 @@ class TaskDaemon(AsyncDaemon):
         else:
             log.error(f"{what} failed {took} permanently: {_describe(error)}", exc_info=error, extra={"status": status})
 
-    async def _execute(self, ctx: SliceContext) -> tuple[dict | None, Exception | None]:
-        """Calls `execute_slice()` within the slice timeout; returns its result or its error"""
+    async def _make_session(self, task: TaskDetailedInfo) -> Session:
+        """
+        Makes the security session which a slice of the task executes under. An error fails the slice, so it is retried as any
+        other failure. Called under the NOP session, within the slice timeout
+        """
+        # TODO: SecurityManager pointcut, it does not exist yet. Only for tasks with an impersonation identity:
+        #   if task.principal_id is not None:
+        #       user = await <SecurityManager>.authenticate(task.principal_id)
+        #       return Session(user=user, origin=...)
+        # Until then such tasks run as all others: under the NOP session, its user is invalid
+        return Session.nop()
+
+    async def _execute(self, acquired: TaskAcquiredSlice, stop_event: Event, log: LogStrand) -> tuple[dict | None, Exception | None]:
+        """Calls `execute_slice()` under its security session and within the slice timeout; returns its result or its error"""
+        task = acquired.task
         Ambient.set_session(None)  # do not inherit the session of whoever started the daemon; each slice has its own context
-        limit = asyncio.timeout(ctx.task.slice_timeout_sec)
+        limit = asyncio.timeout(task.slice_timeout_sec)
         try:
             async with limit:
-                result = await self.execute_slice(ctx)
+                session = await self._make_session(task)
+                Ambient.set_session(session)
+                result = await self.execute_slice(
+                    SliceContext(task=task, slice=acquired.slice, stop_event=stop_event, log=log, session=session))
             if result is not None and not isinstance(result, dict):
                 raise TypeError(f"{self.__class__.__name__}.execute_slice() must return dict or None, got {type(result).__name__}")
             return result, None
@@ -279,9 +299,11 @@ class TaskDaemon(AsyncDaemon):
             return None, fail
         except Exception as err:
             if not limit.expired(): return None, err
-            fail = AzosError(message=f"Slice timeout: exceeded {ctx.task.slice_timeout_sec} s", topic="tasks", frm="execute_slice()", src=408)
+            fail = AzosError(message=f"Slice timeout: exceeded {task.slice_timeout_sec} s", topic="tasks", frm="execute_slice()", src=408)
             fail.__cause__ = err
             return None, fail
+        finally:
+            Ambient.set_session(None)  # the release which follows is work of the daemon, not of the task principal
 
 
 def _describe(err: Exception) -> str:
