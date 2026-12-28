@@ -10,7 +10,8 @@ from typing import override
 import pytest
 
 from azos.oop import free
-from azos.chassis import AppChassis, AppComponent
+from azos.atom import encode
+from azos.chassis import AppChassis, AppComponent, expand_var_expressions
 
 
 def test_10():
@@ -125,5 +126,18 @@ def test_env_alias():
     app = AppChassis("tapp", __file__, "TEST", config=ConfigParser())
     try:
         assert app.env == app.environment == "test"
+    finally:
+        app.dispose()
+
+
+def test_expand_non_string_chassis_var():
+    """Chassis variables which are not strings expand to their text, the property itself keeps its type"""
+    parser = ConfigParser()
+    parser.read_dict({"tapp": {"origin": "east"}})
+    app = AppChassis("tapp", __file__, "test", config=parser)
+    try:
+        assert app.origin == encode("east")
+        assert expand_var_expressions("a-$(chassis::origin)-$(chassis::app)", chassis=app) == f"a-{encode('east')}-tapp"
+        assert expand_var_expressions("$(chassis::no_such)", chassis=app) == "no_such"  # unknown name is left as text
     finally:
         app.dispose()

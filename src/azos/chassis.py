@@ -161,7 +161,7 @@ def expand_var_expressions_once(val: str | None,
         if var_name.startswith(PFX_CHASSIS) and len(var_name) > PFX_CHASSIS_LEN:
             ac = chassis if chassis else AppChassis.get_current_instance()
             nm = var_name[PFX_CHASSIS_LEN:]
-            return getattr(ac, nm, nm)
+            return str(getattr(ac, nm, nm)) # some properties are not strings, e.g. `origin` is an int
 
         #Priority 3: App config $(@sect->key) syntax
         if var_name.startswith("@") and len(var_name) > 4: # @x->y is the minimum length = 5 chars
@@ -600,7 +600,7 @@ class AppChassis(DisposableObject):
         from azos.descriptor import Descriptor
 
         if descriptor_factory is None:
-            result = Descriptor({}, chassis = self)
+            result = Descriptor({}, chassis = self) # type: ignore
             return result
 
         result = descriptor_factory(
@@ -611,7 +611,7 @@ class AppChassis(DisposableObject):
             config=self._config,
             host=self._host
         )
-        result._chassis = self
+        result._chassis = self # type: ignore
 
         return result
 
@@ -671,7 +671,7 @@ class AppChassis(DisposableObject):
 
     @property
     def origin(self) -> int:
-        """Returns logical origin atom of this machine. Reads from [app]origin=atom or defaults to 0"""
+        """Returns logical origin atom int value of this machine. Reads from [app]origin=atom or defaults to 0"""
         return self._origin
 
 
