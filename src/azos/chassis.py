@@ -485,14 +485,22 @@ class AppChassis(DisposableObject):
             AppChassis.__s_current = self
             self._is_default = False
 
-        # Notify all dependencies
-        for callback in AppChassis.__s_global_dependency_callbacks:
-            if callable(callback):
-                callback()
+        # Notify all dependencies. They look up the current instance, hence it is already switched above
+        try:
+            for callback in AppChassis.__s_global_dependency_callbacks:
+                if callable(callback):
+                    callback()
+        except BaseException:
+            # The caller never gets this instance, so nobody else could dispose it: switch back to the default one
+            try:
+                self.dispose()
+            except Exception as ex: # must not replace the original error
+                logging.getLogger("AppChassis").critical(f"Error disposing chassis which failed to load: {ex}", exc_info=ex)
+            raise
 
 
     def __del__(self):
-         if not self._is_default:
+         if not getattr(self, "_is_default", True): # not set when the constructor failed early
              super().__del__() # call base class finalizer for leak detection
 
 

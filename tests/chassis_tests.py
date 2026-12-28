@@ -141,3 +141,66 @@ def test_expand_non_string_chassis_var():
         assert expand_var_expressions("$(chassis::no_such)", chassis=app) == "no_such"  # unknown name is left as text
     finally:
         app.dispose()
+
+
+def _with_callback(monkeypatch, callback):
+    """Adds a global callback for the duration of a test"""
+    attr = "_AppChassis__s_global_dependency_callbacks"
+    monkeypatch.setattr(AppChassis, attr, [*getattr(AppChassis, attr), callback])
+
+
+def test_failed_load_callback_restores_default(monkeypatch):
+    """The original error is raised, the default chassis becomes current, is announced, and a next chassis can be allocated"""
+    seen = []
+    def callback():
+        current = AppChassis.get_current_instance()
+        seen.append(current)
+        if current.app == "bad": raise ValueError("bad settings")
+    _with_callback(monkeypatch, callback)
+
+    with pytest.raises(ValueError, match="bad settings"):
+        AppChassis("bad", __file__, "test", config=ConfigParser())
+
+    assert AppChassis.get_current_instance() is AppChassis.get_default_instance()
+    assert seen[0].app == "bad" and seen[0].is_disposed  # the static was switched before the callback
+    assert seen[1] is AppChassis.get_default_instance()
+
+    app = AppChassis("good", __file__, "test", config=ConfigParser())
+    assert AppChassis.get_current_instance() is app
+    app.dispose()
+
+
+def test_failed_load_callback_and_dispose(monkeypatch):
+    """A callback which fails again while switching back does not replace the original error"""
+    errors = [ValueError("first"), KeyError("second")]
+    def callback():
+        if errors: raise errors.pop(0)
+    _with_callback(monkeypatch, callback)
+
+    with pytest.raises(ValueError, match="first"):
+        AppChassis("bad", __file__, "test", config=ConfigParser())
+    assert not errors
+    assert AppChassis.get_current_instance() is AppChassis.get_default_instance()
+
+
+def test_bad_log_level_does_not_block_next_chassis():
+    """Same with the real logging callback"""
+    import azos.apm.log
+    parser = ConfigParser()
+    parser.read_dict({"log": {"log-chassis-test": "LOUD"}})
+    with pytest.raises(ValueError, match="LOUD"):
+        AppChassis("bad", __file__, "test", config=parser)
+    AppChassis("good", __file__, "test", config=ConfigParser()).dispose()
+
+
+@pytest.mark.filterwarnings("error::pytest.PytestUnraisableExceptionWarning")
+def test_second_chassis_error_is_clean():
+    """Rejecting a second chassis keeps the first one, and the finalizer of the rejected one does not fail"""
+    app = AppChassis("first", __file__, "test", config=ConfigParser())
+    try:
+        with pytest.raises(RuntimeError, match="already allocated"):
+            AppChassis("second", __file__, "test", config=ConfigParser())
+        AppChassis.__new__(AppChassis).__del__()  # the state of a constructor which failed at once
+        assert AppChassis.get_current_instance() is app
+    finally:
+        app.dispose()
