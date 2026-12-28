@@ -268,6 +268,51 @@ def test_session_does_not_leak_01(chassis, mem):
     _run(_Daemon(chassis, body), lambda: len(mem.calls) == 2)
     assert seen == [False, False] and [c[0] for c in mem.calls] == ["success"] * 2
 
+
+def test_session_default_is_nop_01(chassis, mem):
+    """The context has the ambient session; its user is invalid as nobody was authenticated"""
+    seen = []
+    async def body(ctx): seen.append((ctx.session is Ambient.get_session(), ctx.session.origin))
+    mem.queue = [_acquired()]
+    _run(_Daemon(chassis, body), lambda: len(mem.calls) == 1)
+    assert seen == [(True, "sys::nop")]
+
+
+def test_session_scope_01(chassis, mem):
+    """The made session is ambient only while the slice code runs: neither while it is being made, nor for the release"""
+    seen, mine = [], Session(user=None, origin="mine")
+    def look(where): seen.append((where, Ambient.get_session().origin))
+
+    class Daemon(_Daemon):
+        async def _make_session(self, task):
+            look(f"make {task.gdid}")
+            return mine
+
+    async def body(ctx):
+        assert ctx.session is mine
+        look("execute")
+
+    release = mem.task_slice_release_success
+    async def spy(*args):
+        look("release")
+        return await release(*args)
+    mem.task_slice_release_success = spy
+
+    mem.queue = [_acquired()]
+    _run(Daemon(chassis, body), lambda: len(mem.calls) == 1)
+    assert seen == [("make 100", "sys::nop"), ("execute", "mine"), ("release", "sys::nop")]
+
+
+def test_session_error_fails_slice_01(chassis, mem):
+    """When the session can not be made the slice code does not run, the slice is released as failed"""
+    ran, err = [], PermissionError("no such principal")
+    class Daemon(_Daemon):
+        async def _make_session(self, task): raise err
+    async def body(ctx): ran.append(1)
+    mem.queue = [_acquired()]
+    _run(Daemon(chassis, body), lambda: len(mem.calls) == 1)
+    assert not ran and mem.calls[0][:3] == ("failed", 1, err)
+
 #endregion
 
 

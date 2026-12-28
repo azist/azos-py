@@ -19,6 +19,10 @@ from abc import abstractmethod
 from azos.chassis import AppComponent, IAppComponent, AppChassis
 
 
+DAEMON_INTERVAL_SEC_DFLT = 5.0
+"""Default pause between `do_work()` calls, also used when the `interval_s` property of a daemon raises"""
+
+
 class DaemonStatus(Enum):
     """
     Enum representing the status of a daemon.
@@ -132,7 +136,7 @@ class AsyncDaemon(AppComponent, IAsyncDaemonControl):
     @property
     def interval_s(self) -> float:
         """Controls how often the daemon fires its do_work(). Override to change the interval. Default is 5 seconds."""
-        return 5.0
+        return DAEMON_INTERVAL_SEC_DFLT
 
 
     @staticmethod
@@ -158,6 +162,9 @@ class AsyncDaemon(AppComponent, IAsyncDaemonControl):
 
         Check self.is_daemon_active and self._stop_event.is_set() to determine if the daemon is still active and
         should continue working. You can bail out early if the daemon is stopping or has been stopped.
+
+        A leaked error is logged and captured in `daemon_failure`, then the work is repeated after `interval_s`. This includes
+        `asyncio.CancelledError` of something awaited here, unless the daemon task itself is being canceled.
         """
         pass
 
@@ -198,26 +205,53 @@ class AsyncDaemon(AppComponent, IAsyncDaemonControl):
 
 
     async def _run_loop(self) -> None:
+        """Body of the daemon task: spins until asked to stop. If it ends for any other reason, makes that visible"""
+        try:
+            await self._spin()
+        except BaseException as e:
+            self._daemon_failure = e
+            raise
+        finally:
+            if self.is_daemon_active and self._stop_event is not None and not self._stop_event.is_set():
+                # Nobody asked to stop, e.g. the task was canceled from outside. The status must not claim that it still runs
+                self._daemon_status = DaemonStatus.STOPPED
+                self._log.critical(f"Daemon loop ended without a stop request: {self._daemon_failure.__class__.__name__}", exc_info=True)
+
+
+    async def _spin(self) -> None:
         while (self.is_daemon_active and
                self._stop_event is not None and
                not self._stop_event.is_set()):
 
             try:
                 await self.do_work(self._stop_event)
+            except asyncio.CancelledError as e:
+                # Canceling this very task ends the loop. Otherwise `do_work()` has awaited on something which got canceled
+                # by someone else: this is a failure of that piece of work, not a request to stop the daemon
+                task = asyncio.current_task()
+                if task is None or task.cancelling() > 0: raise
+                self._work_leaked("do_work()", e)
             except Exception as e:
-                self._daemon_failure = e
-                self._log.critical(f"  do_work() leaked: {e.__class__.__name__}", exc_info=True)
+                self._work_leaked("do_work()", e)
 
 
-            if not self.is_daemon_active or (self._stop_event is not None and self._stop_event.is_set()):
+            if not self.is_daemon_active or self._stop_event.is_set():
                 break
 
             try:
-                if self._stop_event is not None:
-                    await asyncio.wait_for(self._stop_event.wait(), timeout=self.interval_s)
+                interval_s = float(self.interval_s) # safeguard for when interval returns non float or fails
+            except Exception as e:
+                self._work_leaked("interval_s", e)
+                interval_s = DAEMON_INTERVAL_SEC_DFLT
+
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=interval_s)
                 break
             except asyncio.TimeoutError:
                 pass
 
 
-
+    def _work_leaked(self, what: str, error: BaseException) -> None:
+        """Captures and logs an error which must not end the loop"""
+        self._daemon_failure = error
+        self._log.critical(f"  {what} leaked: {error.__class__.__name__}", exc_info=error)

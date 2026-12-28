@@ -457,6 +457,9 @@ Base class of the workers. A derived class sets the constant `COMPONENT_NAME` (=
 - Return ⇒ `200`. Exception ⇒ failed release (`120`/`500`). `TaskBadRequestError` ⇒ `task_set_bad_request` **first**, then failed release, so the slice is
   neither acquired again nor left in `100`.
 - `slice_timeout_sec` is enforced locally (at an `await`), so that a slow worker does not run next to its own retry. Blocking code can not be interrupted.
+- Security: slice code runs under the session made by `_make_session(task)`, set as the ambient one and passed as `ctx.session`; acquire and release
+  do not run under it. **Pending `SecurityManager`:** a task with `principal_id` will get a session with the authenticated principal. Until then all
+  slices run under the NOP session (invalid user), whatever the `principal_id`.
 - Stop: nothing new is acquired, running slices are signaled (`ctx.stop_event`) and awaited; they end by raising, which costs one try.
 - Must be created after `SGAMemory` (stops before it); starting without a running memory is an error.
 - Outcomes are logged with `rel = ctag`: success INFO, retry WARN, permanent failure / bad request ERROR, failed release CRITICAL, dropped release WARN.

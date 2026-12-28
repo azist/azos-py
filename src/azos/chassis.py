@@ -161,7 +161,7 @@ def expand_var_expressions_once(val: str | None,
         if var_name.startswith(PFX_CHASSIS) and len(var_name) > PFX_CHASSIS_LEN:
             ac = chassis if chassis else AppChassis.get_current_instance()
             nm = var_name[PFX_CHASSIS_LEN:]
-            return getattr(ac, nm, nm)
+            return str(getattr(ac, nm, nm)) # some properties are not strings, e.g. `origin` is an int
 
         #Priority 3: App config $(@sect->key) syntax
         if var_name.startswith("@") and len(var_name) > 4: # @x->y is the minimum length = 5 chars
@@ -485,14 +485,22 @@ class AppChassis(DisposableObject):
             AppChassis.__s_current = self
             self._is_default = False
 
-        # Notify all dependencies
-        for callback in AppChassis.__s_global_dependency_callbacks:
-            if callable(callback):
-                callback()
+        # Notify all dependencies. They look up the current instance, hence it is already switched above
+        try:
+            for callback in AppChassis.__s_global_dependency_callbacks:
+                if callable(callback):
+                    callback()
+        except BaseException:
+            # The caller never gets this instance, so nobody else could dispose it: switch back to the default one
+            try:
+                self.dispose()
+            except Exception as ex: # must not replace the original error
+                logging.getLogger("AppChassis").critical(f"Error disposing chassis which failed to load: {ex}", exc_info=ex)
+            raise
 
 
     def __del__(self):
-         if not self._is_default:
+         if not getattr(self, "_is_default", True): # not set when the constructor failed early
              super().__del__() # call base class finalizer for leak detection
 
 
@@ -600,7 +608,7 @@ class AppChassis(DisposableObject):
         from azos.descriptor import Descriptor
 
         if descriptor_factory is None:
-            result = Descriptor({}, chassis = self)
+            result = Descriptor({}, chassis = self) # type: ignore
             return result
 
         result = descriptor_factory(
@@ -611,7 +619,7 @@ class AppChassis(DisposableObject):
             config=self._config,
             host=self._host
         )
-        result._chassis = self
+        result._chassis = self # type: ignore
 
         return result
 
@@ -647,6 +655,12 @@ class AppChassis(DisposableObject):
 
 
     @property
+    def env(self) -> str:
+        """Alias for `environment`, a shortcut for config variables: `$(chassis::env)`"""
+        return self.environment
+
+
+    @property
     def instance_id(self) -> str:
         """Return a string identifier of the running instance"""
         return self._instance_id
@@ -665,7 +679,7 @@ class AppChassis(DisposableObject):
 
     @property
     def origin(self) -> int:
-        """Returns logical origin atom of this machine. Reads from [app]origin=atom or defaults to 0"""
+        """Returns logical origin atom int value of this machine. Reads from [app]origin=atom or defaults to 0"""
         return self._origin
 
 
@@ -687,7 +701,7 @@ class AppChassis(DisposableObject):
 
         if not result:
             result = expand_var_expressions(
-                self._config.get(self._app, "description"),
+                self._config.get(self._app, "description", fallback=None), # the section or attribute may be absent
                 chassis=self)
 
         if not result:
@@ -709,7 +723,7 @@ class AppChassis(DisposableObject):
         """
 
         result = expand_var_expressions(
-            self._config.get(self._app, "version"),
+            self._config.get(self._app, "version", fallback=None), # the section or attribute may be absent
             chassis=self)
 
         if not result:
@@ -963,7 +977,8 @@ class IAppComponent(Protocol):
 
     Note:
      It is app components that own other components (directors). Directors (owners) should know how to deterministically
-     dispose their owned components, but the chassis does not dispose them, it is the responsibility of the owners.
+     dispose their owned components, but the chassis disposes all left components on its own disposal, typically
+     the directors should dispose their owned components.
     """
 
     @property
@@ -1000,7 +1015,8 @@ class AppComponent(DisposableObject):
 
     Note:
      It is app components that own other components (directors). Directors (owners) should know how to deterministically
-     dispose their owned components, but the chassis does not dispose them, it is the responsibility of the owners.
+     dispose their owned components, but the chassis disposes all left components on its own disposal, typically
+     the directors should dispose their owned components.
     """
 
     _s_sid_counter = 0

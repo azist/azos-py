@@ -456,9 +456,9 @@ def get_pyspark_logger(name: str | None) -> logging.Logger:
 
 # Plumbing for Azos Application chassis load event
 def __app_chassis_load():
+    _activate_az_logging() # first, so the message below already uses the log settings of this chassis
     app = AppChassis.get_current_instance()
     logging.debug(f"App chassis loaded: {"DEFAULT" if app.is_default else app.app}/{app.instance_tag}")
-    _activate_az_logging()
 
 
 # Activate globally
