@@ -65,6 +65,8 @@ PFX_STOCK = "stock::"
 PFX_STOCK_LEN = len(PFX_STOCK)
 """Length of the stock variable prefix, used for optimization when parsing var names"""
 
+PFX_APP_INI_SECTION = "app::"
+"""Prefix for application ini section name where app-chassis level variables such as `version`, `description`, `host` etc. are stored"""
 
 class ConfigError(AzosError):
     """Custom exception type for configuration errors"""
@@ -468,12 +470,12 @@ class AppChassis(DisposableObject):
 
         # reassign host from config, because host is used in logging and other places
         # we need to store it pre-computed
-        configured_host_name = self._config.get(self._app, "host", fallback=None)
+        configured_host_name = self._config.get(self.app_ini_section, "host", fallback=None)
         if configured_host_name is not None and configured_host_name.strip() != "":
             self._host = configured_host_name.strip()
 
         self._origin: int = 0
-        configured_origin = self._config.get(self._app, "origin", fallback=None)
+        configured_origin = self._config.get(self.app_ini_section, "origin", fallback=None)
         if configured_origin is not None:
             # let exception float
             self._origin = aencode(configured_origin)
@@ -674,26 +676,32 @@ class AppChassis(DisposableObject):
 
     @property
     def host(self) -> str:
-        """Returns logical host name of this machine. Read from [app]host=... or defaults to physical host name"""
+        """Returns logical host name of this machine. Read from [app::<app-id>]host=... or defaults to physical host name"""
         return self._host
 
     @property
     def origin(self) -> int:
-        """Returns logical origin atom int value of this machine. Reads from [app]origin=atom or defaults to 0"""
+        """Returns logical origin atom int value of this machine. Reads from [app::<app-id>]origin=atom or defaults to 0"""
         return self._origin
-
 
     @property
     def app(self) -> str:
         """Short application id. Atom recommended"""
         return self._app
 
+    @property
+    def app_ini_section(self) -> str:
+        """
+        Returns the name of the application ini section where app-chassis level variables such as `version`, `description`,
+        `host` etc. are stored. For example: `app::myapp` for app id `myapp`.
+        """
+        return f"{PFX_APP_INI_SECTION}{self._app}"
 
     @property
     def description(self) -> str:
         """
         Returns the application description which is taken from root config descriptor or
-        from app config section `[<app-id>]/description` attribute. If none is found, returns a
+        from app config section `[app::<app-id>]/description` attribute. If none is found, returns a
         default description: `Application <app_id> ver. <version>`.
         """
 
@@ -701,7 +709,7 @@ class AppChassis(DisposableObject):
 
         if not result:
             result = expand_var_expressions(
-                self._config.get(self._app, "description", fallback=None), # the section or attribute may be absent
+                self._config.get(self.app_ini_section, "description", fallback=None), # the section or attribute may be absent
                 chassis=self)
 
         if not result:
@@ -713,7 +721,7 @@ class AppChassis(DisposableObject):
     @property
     def version(self) -> str:
         """
-        Returns the application version from [<app-id>]/version configuration.
+        Returns the application version from [app::<app-id>]/version configuration.
         You can use ENV_VAR expansion like so:
           `version = $(chassis::env)-1.0.0` which will expand to `dev-1.0.0` if the environment is `dev`
         or
@@ -723,7 +731,7 @@ class AppChassis(DisposableObject):
         """
 
         result = expand_var_expressions(
-            self._config.get(self._app, "version", fallback=None), # the section or attribute may be absent
+            self._config.get(self.app_ini_section, "version", fallback=None), # the section or attribute may be absent
             chassis=self)
 
         if not result:

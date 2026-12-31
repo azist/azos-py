@@ -103,11 +103,11 @@ def test_31():
 
 @pytest.mark.parametrize("config, version, description", [
     ({}, "unknown", "Application `tapp` ver. `unknown`"),                                 # no section
-    ({"tapp": {"host": "h1"}}, "unknown", "Application `tapp` ver. `unknown`"),           # section without the attributes
-    ({"tapp": {"version": "", "description": ""}}, "unknown", "Application `tapp` ver. `unknown`"),
-    ({"tapp": {"version": "$(chassis::environment)-1.2"}}, "test-1.2", "Application `tapp` ver. `test-1.2`"),
-    ({"tapp": {"version": "$(chassis::env)-1.2"}}, "test-1.2", "Application `tapp` ver. `test-1.2`"),     # alias
-    ({"tapp": {"version": "1.2", "description": "About $(chassis::app)"}}, "1.2", "About tapp"),
+    ({"app::tapp": {"host": "h1"}}, "unknown", "Application `tapp` ver. `unknown`"),           # section without the attributes
+    ({"app::tapp": {"version": "", "description": ""}}, "unknown", "Application `tapp` ver. `unknown`"),
+    ({"app::tapp": {"version": "$(chassis::environment)-1.2"}}, "test-1.2", "Application `tapp` ver. `test-1.2`"),
+    ({"app::tapp": {"version": "$(chassis::env)-1.2"}}, "test-1.2", "Application `tapp` ver. `test-1.2`"),     # alias
+    ({"app::tapp": {"version": "1.2", "description": "About $(chassis::app)"}}, "1.2", "About tapp"),
 ])
 def test_version_and_description(config, version, description):
     """Configured values get expanded, defaults are used when the config section or its attributes are absent"""
@@ -133,7 +133,7 @@ def test_env_alias():
 def test_expand_non_string_chassis_var():
     """Chassis variables which are not strings expand to their text, the property itself keeps its type"""
     parser = ConfigParser()
-    parser.read_dict({"tapp": {"origin": "east"}})
+    parser.read_dict({"app::tapp": {"origin": "east"}})
     app = AppChassis("tapp", __file__, "test", config=parser)
     try:
         assert app.origin == encode("east")

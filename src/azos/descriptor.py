@@ -34,7 +34,7 @@ from datetime import datetime, timezone
 from types import EllipsisType
 from typing import Any, TypeVar, override
 
-from azos.chassis import AppChassis, ChassisDescriptorFactory, ConfigError, expand_var_expressions
+from azos.chassis import PFX_APP_INI_SECTION, AppChassis, ChassisDescriptorFactory, ConfigError, expand_var_expressions
 from azos.exceptions import AzosError
 
 TEnum = TypeVar("TEnum", bound=Enum)
@@ -926,7 +926,7 @@ class FileChassisDescriptorFactory(ChassisDescriptorFactory):
     A chassis descriptor factory that creates Descriptors from local config file/s.
     The files are expected to be in JSON format and the root file must be a JSON object.
 
-    The root file name is read from the config section named [{app_id}] attr `fs-chassis-descriptor-path`.
+    The root file name is read from the config section named [app::{app_id}] attr `fs-chassis-descriptor-path`.
     If the attribute is not specified, then the root file is co-located with the app chassis entry point and is
     named after it, e.g. `main.py` -> `main.$(env).json`. The path is either absolute or relative to the
     entry point directory. The root file must exist if the factory is `required` (the default), otherwise
@@ -958,11 +958,11 @@ class FileChassisDescriptorFactory(ChassisDescriptorFactory):
         try:
             import os
 
-            # Read from config section named [{app_id}] attr `{CONFIG_FILE_DESCRIPTOR_PATH_ATTR}`; the path is relative
+            # Read from config section named [app::{app_id}] attr `{CONFIG_FILE_DESCRIPTOR_PATH_ATTR}`; the path is relative
             # to the entry point directory, e.g. "config/chassis.json", or absolute (platform dependent).
             # When not specified defaults to a file co-located with the entry point: main.py -> main.$(env).json
             ep_path = os.path.abspath(entry_point_path)
-            cfg_file = config.get(app_id, CONFIG_FILE_DESCRIPTOR_PATH_ATTR, fallback="").strip()
+            cfg_file = config.get(f"{PFX_APP_INI_SECTION}{app_id}", CONFIG_FILE_DESCRIPTOR_PATH_ATTR, fallback="").strip()
             if not cfg_file:
                 cfg_file = f"{os.path.splitext(os.path.basename(ep_path))[0]}.$(env).json"
 

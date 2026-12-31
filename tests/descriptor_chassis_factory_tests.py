@@ -38,7 +38,7 @@ def make_config(path: str | None = None, app_id: str = APP_ID) -> ConfigParser:
     """Makes chassis config, optionally specifying descriptor file path for the app section"""
     config = ConfigParser()
     if path is not None:
-        config.read_dict({app_id: {CONFIG_FILE_DESCRIPTOR_PATH_ATTR: path}})
+        config.read_dict({f"app::{app_id}": {CONFIG_FILE_DESCRIPTOR_PATH_ATTR: path}})
     return config
 
 
@@ -220,7 +220,7 @@ def test_factory_instance_is_reusable():
 
 
 # ----------------------------------------------------------------------------------------------------------------------
-# Custom root path via config `[{app_id}] fs-chassis-descriptor-path`
+# Custom root path via config `[app::{app_id}] fs-chassis-descriptor-path`
 # ----------------------------------------------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("env", ["dev", "prod"])
@@ -255,7 +255,7 @@ def test_custom_path_blank_uses_default():
 
 
 def test_custom_path_other_app_section_is_ignored():
-    """The path is read only from the section named after the app id"""
+    """The path is read only from the `app::{app_id}` section of this app"""
     config = make_config("custom/chassis.$(env).json", app_id="otherapp")
     with chassis("plain", "dev", config=config) as app:
         assert app.descriptor.as_str("name") == "plain"
@@ -299,7 +299,7 @@ def test_custom_path_from_colocated_ini(env: str, expected: str):
     """Path is read from co-located `{stem}-{env}.ini` when the chassis loads its own config"""
     app = AppChassis("iniapp", ep("ini"), env, None, FileChassisDescriptorFactory())
     try:
-        assert app.config.get("iniapp", CONFIG_FILE_DESCRIPTOR_PATH_ATTR).endswith(".json")
+        assert app.config.get("app::iniapp", CONFIG_FILE_DESCRIPTOR_PATH_ATTR).endswith(".json")
         assert app.descriptor.as_str("name") == expected
         assert app.descriptor.as_dict("shared") == COMMON
     finally:
