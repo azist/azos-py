@@ -69,7 +69,8 @@ import sys
 import tempfile
 from typing import override
 
-from azos.chassis import AppChassis, AppComponent, ConfigError, expand_var_expressions as evars
+from azos.chassis import AppChassis, AppComponent
+from azos.gdid_authority import resolve_authority
 
 if sys.platform == "win32":
     import msvcrt
@@ -298,14 +299,7 @@ class GDIDGenerator(AppComponent):
         GDID8.now() # Pause to protect clock drift
         super().__init__(chassis, director)
 
-        auth = evars(chassis.config.get("gdid","authority", fallback=None), chassis=chassis)
-        try:
-            self._authority = int(auth) if auth is not None else -10
-            if not (0 <= self._authority <= GDID8.MAX_AUTHORITY):
-                 raise ValueError(f"Bad authority")
-        except Exception:
-            raise ConfigError(f"GDIDGenerator section `[gdid:authority]` must be an integer between "
-                              f"0 and {GDID8.MAX_AUTHORITY}, got: {auth}. Revise configuration")
+        self._authority = resolve_authority(chassis) # throws if it can not be determined
 
         # place machine wide lock on the authority file to prevent multiple instances of this class with the same
         # authority on the same machine
