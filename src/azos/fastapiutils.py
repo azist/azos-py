@@ -14,6 +14,7 @@ import uvicorn
 from azos.oop import free
 from azos.chassis import AppChassis, Injector
 from azos.apm.log import LogStrand
+from azos.sec.permissions import AuthorizationError
 
 
 CONFIG_SERVER_SECTION = "server"
@@ -78,9 +79,9 @@ def fastapi_builder(chassis: AppChassis, routers: List[APIRouter] | None = None,
     log.debug("  * OTEL added")
 
 
-    # @app.exception_handler(PermissioError)
-    # async def permission_error_handler(request: Request, exc: PermissionError):
-    #     return JSONResponse({"detail": str(exc)}, status_code=403)
+    @app.exception_handler(AuthorizationError)
+    async def authorization_error_handler(request: Request, exc: AuthorizationError):
+        return JSONResponse({"detail": str(exc)}, status_code=exc.status_code)
 
     return log, app
 

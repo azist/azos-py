@@ -5,7 +5,7 @@ rely on `uid` and `pwd` fields.
 
 Call `forget()` method to drop sensitive information and keep just the object shell to signify how users authenticated
 
-Copyright (C) 2018 - 2026 Azist, MIT License
+Copyright (C) 2018 - 2027 Azist, MIT License
 """
 
 from abc import ABC
