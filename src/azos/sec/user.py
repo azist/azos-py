@@ -28,7 +28,7 @@ from azos.sec.rights import Rights
 class UserDescriptor(Descriptor):
     """
     Provides structured access to standardized and azure-specific OIDC/OAuth claims.
-    `UserDescriptors` are used to make instances of `User` primcipal objects
+    `UserDescriptors` are used to make instances of `User` principal objects
     such as: "exp", "iat", "nbf" etc.
     """
 
@@ -453,7 +453,7 @@ class Session:
 
     @property
     def origin(self) -> str:
-        """Origin -who created the session, a short decriptive phrase mostly for admin"""
+        """Origin -who created the session, a short descriptive phrase mostly for admin"""
         return self._origin
 
     @property
@@ -463,5 +463,5 @@ class Session:
 
     @property
     def user(self) -> User:
-        """Returns the user prinicipal. User is always set even if invalid  s this is never None"""
+        """Returns the user principal. User is always set even if invalid  s this is never None"""
         return self._user

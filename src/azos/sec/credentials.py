@@ -57,5 +57,5 @@ class BearerTokenCredentials(Credentials):
         return self._token
 
     def forget(self):
-        """Drop sensitive data to preent accidental disclosure"""
+        """Drop sensitive data to prevent accidental disclosure"""
         self._token = "****"
