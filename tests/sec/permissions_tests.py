@@ -71,7 +71,7 @@ def _session(status: UserStatus) -> Session:
 
 def test_abstract():
     with pytest.raises(TypeError):
-        Permission(1)
+        Permission(1) # type: ignore
     assert DocPermission(1).name == "Doc"
     assert DocPermission(1).full_path == "/app/Doc"
 
@@ -189,7 +189,7 @@ def test_rejects_non_functions():
         class Some: pass
 
     with pytest.raises(TypeError):
-        DocPermission(Access.READ)(123)
+        DocPermission(Access.READ)(123) # type: ignore
 
 
 class Body(BaseModel):
